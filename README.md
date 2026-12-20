@@ -120,6 +120,7 @@ LoadCredentialEncrypted=registry:/etc/credstore.encrypted/registry
 Environment=REGISTRY_AUTH_FILE=%d/registry
 ```
 
+Only the service has that login, so use `systemctl restart stowah` rather than `stowah sync`.
 It is not passed to other users' Podman, which uses that user's own login.
 
 ## Development
