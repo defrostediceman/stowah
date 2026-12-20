@@ -34,7 +34,7 @@ die() {
 declare -A CFG=() SEEN=()
 ITEMS=()
 readonly -A KEYS=(
-    ['container']=" image user "
+    ['container']=" image user unit "
     ['sysext']=" image key check sysupdate "
     ['confext']=" image key check "
     ['brew']=" file user upgrade "
@@ -81,7 +81,10 @@ check_item() {
         die "$item: image must be a full reference, such as ghcr.io/me/app:main"
     fi
     case ${item%%.*} in
-        container) [[ -n $image ]] || die "$item: image is missing" ;;
+        container)
+            [[ -n $image ]] || die "$item: image is missing"
+            [[ $(get "$item" unit x.service) =~ ^[A-Za-z0-9@_.-]+\.service$ ]] || die "$item: unit must be a service, such as web.service"
+            ;;
         sysext | confext)
             if [[ -n ${CFG[$item.sysupdate]:-} ]]; then
                 [[ -z $image$key && $(get "$item" sysupdate) =~ ^[A-Za-z0-9_-]+$ ]] ||
@@ -126,8 +129,10 @@ link() { ln -sfnT "$1" "$2"; }
 container_id() { as_user "$1" podman image inspect --format '{{.Id}}' "$2" 2> /dev/null || true; }
 
 sync_container() {
-    local name=$1 image user old new want have
+    local name=$1 image user unit old new want have manager=(systemctl)
     image=$(get "container.$name" image) user=$(get "container.$name" user root)
+    unit=$(get "container.$name" unit)
+    [[ $user == root ]] || manager=(systemctl --user)
     old=$(container_id "$user" "$image")
     if [[ -d $EMBEDDED/$name ]]; then
         # Compare digests, not names: an OS update or rollback changes the copy behind one name.
@@ -145,6 +150,8 @@ sync_container() {
         return
     fi
     log "container.$name: now ${new:0:12}"
+    # Before the old copy goes: until then the container still uses it.
+    [[ -z $unit ]] || as_user "$user" "${manager[@]}" restart "$unit"
     # Remove only the copy just replaced, and only if nothing else names or uses it.
     if [[ -n $old && $(as_user "$user" podman image inspect --format '{{len .RepoTags}}' "$old" 2> /dev/null || true) == 0 ]]; then
         as_user "$user" podman rmi "$old" > /dev/null 2>&1 || log "container.$name: kept ${old:0:12}, still in use"
@@ -271,8 +278,7 @@ activate() {
     else
         [[ $rc != 0 ]] || rc=1
         go_back "$item" "$trial"
-        # The check may also load the settings into what is running, so load the old ones again.
-        if is_merged "$item"; then run_check "$item" || true; fi
+        reload_old "$item"
     fi
     trap - TERM INT HUP
     return "$rc"
@@ -283,6 +289,9 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
     "systemd-${1%%.*}" refresh >&2 || log "$1: the refresh after going back failed too"
     log "$1: went back to what was there before"
 }
+
+# The check may also load the settings into what is running, so load the old ones again.
+reload_old() { if is_merged "$1"; then run_check "$1" || true; fi; }
 
 sync_sysupdate() {
     local item=$1 component=$2 rc=0
@@ -301,7 +310,10 @@ sync_extension() {
     fi
     ext_dirs "$item"
     # Left by a run that was killed
-    if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then go_back "$item" "$trial"; fi
+    if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then
+        go_back "$item" "$trial"
+        reload_old "$item"
+    fi
     digest=$(skopeo inspect --raw "docker://$(get "$item" image)" | sha)
     key=$(sha < "$(get "$item" key)")
     version=$dir/$digest

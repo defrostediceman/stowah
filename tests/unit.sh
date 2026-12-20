@@ -61,6 +61,7 @@ ${C}user=["me"]
 [container.x]\nimage="nginx"
 [container.x]\nimage="docker.io/a/b\\\\",\\\\"c"
 [container.x]\nimage="-x.io/a"
+[container.x]\nimage="docker.io/a/b"\nunit="--now"
 [confext.x]\nimage="ghcr.io/a/b"
 [confext.x]\nimage="ghcr.io/a/b"\nkey="relative.pub"
 [confext.x]\nimage="ghcr.io/a/b"\nkey="/a\\'b"
@@ -102,6 +103,16 @@ web
 echo new > "$tmp/root/id"
 run sync > /dev/null
 ok "unchanged removes nothing" 0 "$(did 'podman rmi')"
+fake systemctl :
+fresh
+web
+echo 'unit = "web.service"' >> "$tmp/root/etc/stowah.toml"
+echo old > "$tmp/root/id"
+run sync > /dev/null
+ok "restarts its unit, then removes the old copy" "systemctl --user restart web.service podman rmi old" "$(grep -E '^(systemctl|podman rmi)' "$LOG" | xargs)"
+: > "$LOG"
+run sync > /dev/null
+ok "unchanged restarts nothing" 0 "$(did systemctl)"
 fresh
 web
 e=$tmp/root/usr/lib/stowah/container/web

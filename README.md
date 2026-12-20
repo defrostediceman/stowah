@@ -57,6 +57,7 @@ strings without escapes, `true` and `false`. Anything else is an error, and so i
 |---|---|---|
 | `image` | container, confext, sysext | Full reference, with the registry |
 | `user` | container, brew | Who it is for. Containers default to root; Homebrew needs a user |
+| `unit` | container | The service that runs it, restarted when the image changes: the user's own, or the system's for root |
 | `key` | confext, sysext | Full path of the sigstore public key that signed the image. Required with `image` |
 | `check` | confext, sysext | A shell command that must succeed after the merge |
 | `sysupdate` | sysext | Instead of `image` and `key`: a systemd-sysupdate component that installs an extension of this name |
