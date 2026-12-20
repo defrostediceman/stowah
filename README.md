@@ -57,6 +57,7 @@ strings without escapes, `true` and `false`. Anything else is an error, and so i
 |---|---|---|
 | `image` | container, confext, sysext | Full reference, with the registry |
 | `user` | container, brew | Who it is for. Containers default to root; Homebrew needs a user |
+| `unit` | container | The service that runs it, restarted when the image changes: the user's own, or the system's for root |
 | `key` | confext, sysext | Full path of the sigstore public key that signed the image. Required with `image` |
 | `check` | confext, sysext | A shell command that must succeed after the merge |
 | `sysupdate` | sysext | Instead of `image` and `key`: a systemd-sysupdate component that installs an extension of this name |
@@ -89,7 +90,8 @@ An extension can replace any file in `/etc` or `/usr`, so a new version is kept 
 - `check` succeeds within five minutes.
 
 Until then it is merged from `/run`, which a reboot clears, so a crash or power cut comes back up on the version before.
-A version that fails goes back at once. One that failed `check`, or that you rolled back, is held back until a newer one
+`check` may also load the new settings, with `networkctl reload` for example. A version that fails goes back at once, and
+`check` then runs again, to load the old ones. One that failed `check`, or that you rolled back, is held back until a newer one
 is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
 
 With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. Stowah only makes sure the extension
@@ -119,6 +121,7 @@ LoadCredentialEncrypted=registry:/etc/credstore.encrypted/registry
 Environment=REGISTRY_AUTH_FILE=%d/registry
 ```
 
+Only the service has that login, so use `systemctl restart stowah` rather than `stowah sync`.
 It is not passed to other users' Podman, which uses that user's own login.
 
 ## Development
