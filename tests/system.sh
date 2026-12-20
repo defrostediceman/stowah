@@ -63,7 +63,7 @@ printf '[ConfExt]\nMutable=yes\n' > /etc/systemd/confext.conf.d/60-mutable.conf 
 
 {
     item confext net
-    echo 'check = "! grep -q broken /etc/net.txt"'
+    echo 'check = "cp /etc/net.txt /run/loaded; ! grep -q broken /etc/net.txt"'
     item sysext tool
 } > /etc/stowah.toml
 publish confext net one
@@ -82,6 +82,7 @@ publish confext net three
 ok "until a newer one" "0 three" "$(run sync) $(etc)"
 publish confext net broken
 ok "failed check goes back" "1 three" "$(run sync) $(etc)"
+ok "& loads the old settings again" three "$(< /run/loaded)"
 ok "and is not retried" "0 three" "$(run sync) $(etc)"
 publish confext net evil bad
 ok "wrong key refused" "1 three" "$(run sync) $(etc)"

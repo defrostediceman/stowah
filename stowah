@@ -185,8 +185,7 @@ is_merged() {
 
 # Merge & make sure the machine is still usable. Returns 3 if only the item's check failed.
 refresh() {
-    local item=$1 kind=${1%%.*} check writable=no
-    check=$(get "$item" check)
+    local item=$1 kind=${1%%.*} writable=no
     [[ -w $ROOT/etc ]] && writable=yes
     "systemd-$kind" refresh >&2 || {
         log "$item: systemd-$kind refresh failed"
@@ -200,10 +199,16 @@ refresh() {
         log "$item: the merge made /etc read-only; see \"Keeping /etc writable\" in the README"
         return 1
     fi
+    run_check "$item" || return 3
+}
+
+run_check() {
+    local check
+    check=$(get "$1" check)
     # Without the lock, which anything the check leaves running would hold on to.
     [[ -z $check ]] || timeout 5m bash -c "$check" >&2 9>&- || {
-        log "$item: its check failed: $check"
-        return 3
+        log "$1: its check failed: $check"
+        return 1
     }
 }
 
@@ -266,6 +271,8 @@ activate() {
     else
         [[ $rc != 0 ]] || rc=1
         go_back "$item" "$trial"
+        # The check may also load the settings into what is running, so load the old ones again.
+        if is_merged "$item"; then run_check "$item" || true; fi
     fi
     trap - TERM INT HUP
     return "$rc"
