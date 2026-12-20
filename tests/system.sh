@@ -48,9 +48,13 @@ publish() {
 item() { printf '[%s.%s]\nimage = "%s/%s:main"\nkey = "/var/lib/keys/good.pub"\n' "$1" "$2" $reg "$2"; }
 # Every process of a session, as systemd does to a service: `timeout` has a group of its own.
 stop() {
-    local p
-    for p in /proc/[0-9]*; do
-        [[ $(cut -d' ' -f6 "$p/stat" 2> /dev/null) != "$2" ]] || kill "-$1" "${p#/proc/}" 2> /dev/null
+    local p again=1
+    while [[ -n $again ]]; do # until none is left that was started meanwhile
+        again=""
+        for p in /proc/[0-9]*; do
+            [[ $(cut -d' ' -f6 "$p/stat" 2> /dev/null) == "$2" ]] && kill "-$1" "${p#/proc/}" 2> /dev/null && [[ $1 == KILL ]] && again=1
+        done
+        sleep 0.1
     done
 }
 etc() { cat /etc/net.txt 2> /dev/null || echo none; }
