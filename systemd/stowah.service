@@ -1,0 +1,16 @@
+[Unit]
+Description=Fetch & apply what stowah's config lists
+Documentation=https://github.com/defrostediceman/stowah
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=|/etc/stowah.toml
+ConditionPathExists=|/usr/lib/stowah/stowah.toml
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/stowah sync
+TimeoutStartSec=1h
+# No sandboxing: options that give the service its own mounts hide the merge from the system.
+
+[Install]
+WantedBy=multi-user.target

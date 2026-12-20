@@ -1,0 +1,479 @@
+#!/usr/bin/env bash
+# stowah: fetch what a config file lists & put it where it runs.
+set -euo pipefail
+shopt -s inherit_errexit nullglob
+
+readonly VERSION=dev             # a release sets it
+readonly ROOT="${STOWAH_ROOT:-}" # a prefix for every path below, for tests
+readonly STATE="$ROOT/var/lib/stowah" EMBEDDED="$ROOT/usr/lib/stowah/container"
+
+usage() {
+    cat << 'USAGE'
+usage: stowah COMMAND [-c FILE] [ITEM...]
+
+  sync      fetch what is new, check it & put it in place
+  embed     copy the listed container images into an OS image being built
+  status    show what is installed
+  check     check the config & print it, one setting a line
+  rollback  put back an extension's previous version: rollback sysext.NAME
+  version
+
+An ITEM is KIND.NAME, such as container.web. With none, every item is done.
+FILE defaults to /etc/stowah.toml, or else /usr/lib/stowah/stowah.toml.
+USAGE
+}
+
+log() { printf 'stowah: %s\n' "$*" >&2; }
+die() {
+    log "$*"
+    exit 1
+}
+
+# --- config: the part of TOML that is [kind.name] tables of strings & booleans ---
+
+declare -A CFG=() SEEN=()
+ITEMS=()
+readonly -A KEYS=(
+    ['container']=" image user "
+    ['sysext']=" image key check sysupdate "
+    ['confext']=" image key check "
+    ['brew']=" file user upgrade "
+)
+
+read_config() {
+    local file=$1 line n=0 item="" kind key value
+    local blank='^[[:space:]]*(#.*)?$' end='[[:space:]]*(#.*)?$'
+    local table='^[[:space:]]*\[([a-z]+)\.([A-Za-z0-9_-]+)\]'
+    local pair='^[[:space:]]*([a-z]+)[[:space:]]*=[[:space:]]*'
+    [[ -r $file && ! -d $file ]] || die "cannot read config $file"
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        line=${line%$'\r'}
+        if [[ $line =~ $blank ]]; then
+            continue
+        elif [[ $line =~ $table$end ]]; then
+            kind=${BASH_REMATCH[1]} item=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
+            [[ -n ${KEYS[$kind]:-} ]] || die "$file:$n: unknown kind '$kind'"
+            [[ -z ${SEEN[$item]:-} ]] || die "$file:$n: [$item] is listed twice"
+            SEEN[$item]=1
+            ITEMS+=("$item")
+        elif [[ $line =~ ${pair}\"([^\"\\]*)\"$end || $line =~ ${pair}\'([^\']*)\'$end ||
+            $line =~ ${pair}(true|false)$end ]]; then
+            key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+            [[ -n $item ]] || die "$file:$n: '$key' is outside a [kind.name] table"
+            [[ ${KEYS[${item%%.*}]} == *" $key "* ]] || die "$file:$n: ${item%%.*} has no setting '$key'"
+            [[ -z ${CFG[$item.$key]+x} ]] || die "$file:$n: '$key' is set twice"
+            [[ $value != *[[:cntrl:]]* ]] || die "$file:$n: control character in '$key'"
+            CFG[$item.$key]=$value
+        else
+            die "$file:$n: not understood (tables are [kind.name]; values are strings without escapes, true or false): $line"
+        fi
+    done < "$file"
+    for item in "${ITEMS[@]}"; do check_item "$item"; done
+}
+
+get() { printf '%s' "${CFG[$1.$2]:-${3:-}}"; }
+
+check_item() {
+    local item=$1 image key
+    image=$(get "$item" image) key=$(get "$item" key)
+    if [[ -n $image && ! $image =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$ ]]; then
+        die "$item: image must be a full reference, such as ghcr.io/me/app:main"
+    fi
+    case ${item%%.*} in
+        container) [[ -n $image ]] || die "$item: image is missing" ;;
+        sysext | confext)
+            if [[ -n ${CFG[$item.sysupdate]:-} ]]; then
+                [[ -z $image$key && $(get "$item" sysupdate) =~ ^[A-Za-z0-9_-]+$ ]] ||
+                    die "$item: sysupdate is a component name, used without image or key"
+            else
+                [[ -n $image ]] || die "$item: needs image & key, or sysupdate"
+                [[ $image != *:*@* || ${image##*/} != *:*@* ]] || die "$item: image has a tag or a digest, not both"
+                # An extension can replace any file in /usr or /etc, so unsigned is never an option.
+                [[ $key =~ ^/[A-Za-z0-9._/-]+$ ]] || die "$item: key must be the full path of the public key its image is signed with"
+            fi
+            ;;
+        brew)
+            [[ $(get "$item" file) == /* ]] || die "$item: file must be the full path of a Brewfile"
+            [[ $(get "$item" user root) != root ]] || die "$item: user is missing (Homebrew refuses root)"
+            [[ $(get "$item" upgrade false) =~ ^(true|false)$ ]] || die "$item: upgrade is true or false"
+            ;;
+    esac
+}
+
+# --- helpers ---
+
+# Run a command as a user, in that user's home & runtime directory.
+# Root's registry login stays with root.
+as_user() {
+    local user=$1 uid home
+    shift
+    if [[ $user == "$(id -un)" ]]; then
+        "$@"
+        return
+    fi
+    uid=$(id -u "$user")
+    home=$(getent passwd "$user" | cut -d: -f6)
+    (cd / && runuser -u "$user" -- env -u REGISTRY_AUTH_FILE HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "$@")
+}
+
+sha() { sha256sum | cut -d' ' -f1; }
+
+link() { ln -sfnT "$1" "$2"; }
+
+# --- containers ---
+
+container_id() { as_user "$1" podman image inspect --format '{{.Id}}' "$2" 2> /dev/null || true; }
+
+sync_container() {
+    local name=$1 image user old new want have
+    image=$(get "container.$name" image) user=$(get "container.$name" user root)
+    old=$(container_id "$user" "$image")
+    if [[ -d $EMBEDDED/$name ]]; then
+        # Compare digests, not names: an OS update or rollback changes the copy behind one name.
+        want=sha256:$(sha < "$EMBEDDED/$name/manifest.json")
+        have=$(as_user "$user" podman image inspect --format '{{.Digest}}' "$image" 2> /dev/null || true)
+        [[ $have == "$want" ]] ||
+            as_user "$user" skopeo copy -q --preserve-digests "dir:$EMBEDDED/$name" "containers-storage:$image"
+    else
+        as_user "$user" podman pull -q --policy=always "$image" > /dev/null
+    fi
+    new=$(container_id "$user" "$image")
+    [[ -n $new ]] || die "container.$name: $image is not in $user's storage after the copy"
+    if [[ $new == "$old" ]]; then
+        log "container.$name: up to date"
+        return
+    fi
+    log "container.$name: now ${new:0:12}"
+    # Remove only the copy just replaced, and only if nothing else names or uses it.
+    if [[ -n $old && $(as_user "$user" podman image inspect --format '{{len .RepoTags}}' "$old" 2> /dev/null || true) == 0 ]]; then
+        as_user "$user" podman rmi "$old" > /dev/null 2>&1 || log "container.$name: kept ${old:0:12}, still in use"
+    fi
+}
+
+embed_container() {
+    local name=$1 image
+    image=$(get "container.$name" image)
+    mkdir -p "$EMBEDDED"
+    skopeo copy -q --preserve-digests "docker://$image" "dir:$EMBEDDED/$name"
+    log "container.$name: embedded $image"
+}
+
+# --- system & configuration extensions ---
+#
+# Versions are kept as STATE/KIND/NAME/HASH/NAME.raw, beside `key`, the hash of the key
+# each was verified with, written last. The link in /var/lib/{extensions,confexts} only
+# ever points at a version that passed: a new one is tried through /run, which systemd
+# prefers & a reboot clears, so a crash at any point comes back up on the old one.
+
+ext_dirs() { # sets dir, live & trial for an item
+    local name=${1#*.} in=extensions
+    [[ $1 == sysext.* ]] || in=confexts
+    dir=$STATE/${1%%.*}/$name live=$ROOT/var/lib/$in/$name.raw trial=$ROOT/run/$in/$name.raw
+}
+
+# The HASH of the version a link points at
+version_of() { if [[ -L $1 ]]; then basename "$(dirname "$(readlink "$1")")"; fi; }
+
+is_rejected() { [[ -e $1/rejected ]] && grep -qxF "$2" "$1/rejected"; }
+
+# refresh exits 0 even when it had to leave an image out, so ask.
+is_merged() {
+    "systemd-${1%%.*}" status --json=short |
+        jq -e --arg n "${1#*.}" 'any(.[]; .extensions | arrays | index([$n]))' > /dev/null
+}
+
+# Merge & make sure the machine is still usable. Returns 3 if only the item's check failed.
+refresh() {
+    local item=$1 kind=${1%%.*} check writable=no
+    check=$(get "$item" check)
+    [[ -w $ROOT/etc ]] && writable=yes
+    "systemd-$kind" refresh >&2 || {
+        log "$item: systemd-$kind refresh failed"
+        return 1
+    }
+    is_merged "$item" || {
+        log "$item: systemd-$kind did not merge it"
+        return 1
+    }
+    if [[ $writable == yes && ! -w $ROOT/etc ]]; then
+        log "$item: the merge made /etc read-only; see \"Keeping /etc writable\" in the README"
+        return 1
+    fi
+    [[ -z $check ]] || timeout 5m bash -c "$check" >&2 || {
+        log "$item: its check failed: $check"
+        return 3
+    }
+}
+
+# Refuse an image that would merge wrongly, before it is live.
+inspect_extension() (
+    kind=$1 name=$2 raw=$3
+    release=etc/extension-release.d
+    [[ $kind == sysext ]] && release=usr/lib/extension-release.d
+    mnt=$(mktemp -d "$STATE/mnt.XXXXXX") || die "$kind.$name: cannot make a mount point"
+    trap 'mountpoint -q "$mnt" && systemd-dissect --umount "$mnt"; rmdir "$mnt"' EXIT
+    systemd-dissect --mount --read-only "$raw" "$mnt" >&2 || die "$kind.$name: not a disk image systemd can mount"
+    [[ -f $mnt/$release/extension-release.$name ]] || die "$kind.$name: the image has no $release/extension-release.$name"
+    # Files without a label are unreadable to confined programs: a confext like that
+    # breaks every login.
+    if grep -qw selinuxfs /proc/filesystems; then
+        bad=$(find "$mnt" -printf '%Z /%P\n' | grep -m1 -E ':unlabeled_t:|^[^:]* ' || true)
+        [[ -z $bad ]] || die "$kind.$name: ${bad#* } has no SELinux label; build the image with labels"
+    fi
+)
+
+# Download a signed, single-file OCI artifact: fetch_extension ITEM DIGEST FILE
+fetch_extension() (
+    item=$1 digest=$2 out=$3
+    image=$(get "$item" image) key=$(get "$item" key)
+    repo=${image%@*}
+    [[ ${repo##*/} != *:* ]] || repo=${repo%:*}
+    tmp=$(mktemp -d "$STATE/fetch.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    mkdir "$tmp/registries.d"
+    printf 'docker:\n  %s:\n    use-sigstore-attachments: true\n' "$repo" > "$tmp/registries.d/stowah.yaml"
+    printf '{"default":[{"type":"reject"}],"transports":{"docker":{"%s":[{"type":"sigstoreSigned","keyPath":"%s","signedIdentity":{"type":"matchRepository"}}]}}}\n' \
+        "$repo" "$key" > "$tmp/policy.json"
+    skopeo --policy "$tmp/policy.json" --registries.d "$tmp/registries.d" \
+        copy -q "docker://$repo@sha256:$digest" "dir:$tmp/image" >&2 || die "$item: download or signature check failed"
+    layer=$(jq -er 'if (.layers | length) == 1 then .layers[0].digest else empty end' "$tmp/image/manifest.json") ||
+        die "$item: the artifact must hold exactly one file"
+    mv "$tmp/image/${layer#sha256:}" "$out"
+)
+
+# Try a version & keep it if it passes: activate ITEM HASH. Returns what refresh does.
+# Called with errexit off, so every step that matters is tested.
+activate() {
+    local item=$1 hash=$2 name=${1#*.} dir live trial old rc=0
+    ext_dirs "$item"
+    local l
+    for l in "$live" "$trial"; do
+        if [[ -e $l || -L $l ]] && [[ $(readlink "$l") != "$dir/"* ]]; then
+            log "$item: $l was not put there by stowah, leaving it alone"
+            return 1
+        fi
+    done
+    old=$(version_of "$live")
+    trap 'go_back "$item" "$trial"; exit 1' TERM INT HUP
+    mkdir -p "${live%/*}" "${trial%/*}" && link "$dir/$hash/$name.raw" "$trial" && refresh "$item" || rc=$?
+    if [[ $rc == 0 && -n $old && $old != "$hash" ]] && ! is_rejected "$dir" "$old"; then
+        link "$old" "$dir/previous" || rc=1
+    fi
+    if [[ $rc == 0 ]] && link "$dir/$hash/$name.raw" "$live" && sync -f "$live"; then
+        rm -f "$trial"
+    else
+        [[ $rc != 0 ]] || rc=1
+        go_back "$item" "$trial"
+    fi
+    trap - TERM INT HUP
+    return "$rc"
+}
+
+go_back() { # go_back ITEM TRIAL: drop the version on trial
+    rm -f "$2"
+    "systemd-${1%%.*}" refresh >&2 || log "$1: the refresh after going back failed too"
+    log "$1: went back to what was there before"
+}
+
+sync_sysupdate() {
+    local item=$1 component=$2 rc=0
+    # Refresh even if the update failed: what is installed should still be merged.
+    "${STOWAH_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate}" --component="$component" update >&2 || rc=1
+    refresh "$item" || rc=1
+    [[ $rc == 0 ]] || die "$item: systemd-sysupdate, the merge or its check failed"
+    log "$item: up to date"
+}
+
+sync_extension() {
+    local item=$1 kind=${1%%.*} name=${1#*.} dir live trial digest key version rc=0
+    if [[ -n $(get "$item" sysupdate) ]]; then
+        sync_sysupdate "$item" "$(get "$item" sysupdate)"
+        return
+    fi
+    ext_dirs "$item"
+    # Left by a run that was killed
+    if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then go_back "$item" "$trial"; fi
+    digest=$(skopeo inspect --raw "docker://$(get "$item" image)" | sha)
+    key=$(sha < "$(get "$item" key)")
+    version=$dir/$digest
+    if [[ $(version_of "$live") != "$digest" && $NAMED == no ]] && is_rejected "$dir" "$digest"; then
+        is_merged "$item" || die "$item: ${digest:0:12} was rejected & nothing else is merged; 'stowah sync $item' tries it again"
+        log "$item: holding back ${digest:0:12}, which was rejected; 'stowah sync $item' tries it again"
+        return
+    fi
+    if [[ ! -s $version/$name.raw || ! -e $version/key || $(< "$version/key") != "$key" ]]; then
+        mkdir -p "$version"
+        fetch_extension "$item" "$digest" "$version/new"
+        inspect_extension "$kind" "$name" "$version/new" || {
+            rm -f "$version/new"
+            exit 1
+        }
+        # Flushed before `key` says it is whole, or a power cut could leave it empty.
+        sync "$version/new"
+        mv -fT "$version/new" "$version/$name.raw"
+        echo "$key" > "$version/key"
+        sync -f "$version"
+    fi
+    if [[ $(readlink "$live" || true) == "$version/$name.raw" ]]; then
+        is_merged "$item" || refresh "$item" || die "$item: installed, but not merged or not passing"
+        log "$item: up to date"
+        return
+    fi
+    activate "$item" "$digest" || rc=$?
+    prune "$item"
+    if [[ $rc != 0 ]]; then
+        # Only its own check condemns a version. Anything else may be fixed by the next run.
+        [[ $rc != 3 ]] || is_rejected "$dir" "$digest" || echo "$digest" >> "$dir/rejected"
+        exit 1
+    fi
+    if is_rejected "$dir" "$digest"; then sed -i "/^$digest\$/d" "$dir/rejected"; fi
+    log "$item: now ${digest:0:12}"
+}
+
+# Keep the live version & the one before. With nothing live, keep everything.
+prune() {
+    local dir live trial
+    ext_dirs "$1"
+    [[ -s $live ]] || return 0
+    find "$dir" -mindepth 1 -maxdepth 1 -type d ! -name "$(version_of "$live")" \
+        ! -name "$(version_of_previous "$dir")" -exec rm -rf {} +
+}
+
+version_of_previous() { if [[ -L $1/previous ]]; then readlink "$1/previous"; fi; }
+
+rollback_item() {
+    local item=$1 name=${1#*.} dir live trial bad back
+    [[ -z $(get "$item" sysupdate) ]] || die "$item: systemd-sysupdate manages it, so stowah cannot roll it back"
+    ext_dirs "$item"
+    back=$(version_of_previous "$dir") bad=$(version_of "$live")
+    [[ -n $back && $back != "$bad" && -s $dir/$back/$name.raw ]] || die "$item: there is no previous version"
+    [[ $(< "$dir/$back/key") == "$(sha < "$(get "$item" key)")" ]] || die "$item: the previous version was signed with another key"
+    # First, so that an interrupted rollback cannot bring it back.
+    [[ -z $bad ]] || echo "$bad" >> "$dir/rejected"
+    activate "$item" "$back" || die "$item: could not roll back"
+    rm -f "$dir/previous"
+    log "$item: back to ${back:0:12}; ${bad:0:12} is held back"
+}
+
+# --- Homebrew ---
+
+sync_brew() {
+    local name=$1 user file brew
+    user=$(get "brew.$name" user) file=$(get "brew.$name" file)
+    [[ -r $file ]] || die "brew.$name: cannot read $file"
+    brew=$(PATH=$PATH:/home/linuxbrew/.linuxbrew/bin type -P brew) || die "brew is not installed"
+    as_user "$user" env PATH="${brew%/*}:$PATH" "$brew" bundle install --file="$file" >&2
+    [[ $(get "brew.$name" upgrade) != true ]] || as_user "$user" env PATH="${brew%/*}:$PATH" "$brew" upgrade >&2
+    log "brew.$name: up to date"
+}
+
+# --- commands ---
+
+sync_item() {
+    case ${1%%.*} in
+        container) sync_container "${1#*.}" ;;
+        brew) sync_brew "${1#*.}" ;;
+        *) sync_extension "$1" ;;
+    esac
+}
+
+embed_item() {
+    case ${1%%.*} in
+        container) embed_container "${1#*.}" ;;
+        *) log "$1: not embedded, sync fetches it" ;;
+    esac
+}
+
+status_item() {
+    local item=$1 kind=${1%%.*} dir live trial state
+    case $kind in
+        container)
+            state=$(container_id "$(get "$item" user root)" "$(get "$item" image)")
+            state=${state:0:12}
+            ;;
+        brew) state="see: brew bundle check --file=$(get "$item" file)" ;;
+        *)
+            ext_dirs "$item"
+            state=$(version_of "$live")
+            [[ -z $(get "$item" sysupdate) ]] || state="sysupdate"
+            state=${state:0:12}
+            [[ -z $state ]] || is_merged "$item" || state="$state, NOT MERGED"
+            ;;
+    esac
+    printf '%-32s %s\n' "$item" "${state:-not installed}"
+}
+
+main() {
+    local command=${1:-} config="" opt item rc failed=0 stopped="" wanted
+    [[ $# == 0 ]] || shift
+    case $command in
+        sync | embed | status | check | rollback) ;;
+        version | --version)
+            echo "$VERSION"
+            return
+            ;;
+        help | -h | --help)
+            usage
+            return
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+    while getopts c: opt; do
+        [[ $opt == c ]] || {
+            usage >&2
+            exit 2
+        }
+        config=$OPTARG
+    done
+    shift $((OPTIND - 1))
+    wanted=("$@")
+    if [[ -z $config ]]; then
+        config=$ROOT/etc/stowah.toml
+        [[ -e $config ]] || config=$ROOT/usr/lib/stowah/stowah.toml
+    fi
+    read_config "$config"
+    for item in "${wanted[@]}"; do [[ -n ${SEEN[$item]:-} ]] || die "$item is not in $config"; done
+    NAMED=yes
+    [[ ${#wanted[@]} -gt 0 ]] || { NAMED=no wanted=("${ITEMS[@]}"); }
+
+    case $command in
+        check)
+            for item in "${!CFG[@]}"; do printf '%s=%s\n' "$item" "${CFG[$item]}"; done | sort
+            return
+            ;;
+        rollback)
+            [[ ${#wanted[@]} == 1 && ${wanted[0]} == @(sysext|confext).* ]] || die "rollback takes one sysext.NAME or confext.NAME"
+            ;;
+    esac
+    if [[ $command == sync || $command == rollback ]]; then
+        mkdir -p "$STATE"
+        exec 9> "$STATE/lock"
+        flock -n 9 || die "another stowah is running"
+        rm -rf "$STATE"/fetch.*
+    fi
+    # One bad item must not stop the rest. A plain subshell, not `f || ...`, which
+    # would switch off errexit inside it.
+    # Stopped, it waits for the item in hand to undo what it was trying.
+    trap stopped=1 TERM INT HUP
+    for item in "${wanted[@]}"; do
+        set +e
+        (
+            set -e
+            "${command}_item" "$item"
+        )
+        rc=$?
+        set -e
+        [[ $rc == 0 ]] || {
+            log "$item: FAILED"
+            failed=1
+        }
+        [[ -z $stopped ]] || die "stopped"
+    done
+    return "$failed"
+}
+
+[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"

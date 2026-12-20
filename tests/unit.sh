@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Tests without root, network or real services: every outside program is faked.
+# shellcheck disable=SC2016 # the fakes below are written out, not expanded
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+stowah=$PWD/stowah tmp=$(mktemp -d) pass=0 fail=0
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/bin"
+export PATH="$tmp/bin:$PATH" LOG="$tmp/log" ME
+ME=$(id -un)
+
+ok() { if [[ $2 == "$3" ]]; then pass=$((pass + 1)); else
+    fail=$((fail + 1))
+    printf 'FAIL %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3"
+fi; }
+fake() { printf '#!/usr/bin/env bash\necho "%s $*" >> "$LOG"\n%s\n' "$1" "$2" > "$tmp/bin/$1" && chmod +x "$tmp/bin/$1"; }
+fresh() {
+    rm -rf "$tmp/root" && mkdir -p "$tmp/root/etc" && : > "$LOG"
+    export STOWAH_ROOT="$tmp/root"
+}
+config() { cat > "$tmp/root/etc/stowah.toml"; }
+run() {
+    "$stowah" "$@" > "$tmp/out" 2>&1
+    echo $?
+}
+
+# --- config: what stowah accepts means the same to a real TOML parser ---
+fresh
+tricky=$'# comment\n[container.web] # trailing\n  image = "docker.io/library/nginx:stable"   # why\n\tuser=\'root\'\r\n[confext.a-b_1]\nimage="ghcr.io/me/x@sha256:'$(printf '%064d' 1)$'"\nkey = "/k.pub"\ncheck = "test \'#\' = \'#\'"\n[brew.b]\nfile = "/B"\nuser = "me"\nupgrade = true'
+printf '%s' "$tricky" > "$tmp/tricky.toml"
+for f in examples/stowah.toml "$tmp/tricky.toml"; do
+    cp "$f" "$tmp/c.toml" || exit 1
+    ok "same as tomllib" "$(python3 -c '
+import sys, tomllib
+for k, items in tomllib.load(open(sys.argv[1], "rb")).items():
+    for n, s in items.items():
+        for key, v in s.items(): print(f"{k}.{n}.{key}={str(v).lower() if isinstance(v, bool) else v}")
+' "$tmp/c.toml" | LC_ALL=C sort)" "$(LC_ALL=C "$stowah" check -c "$tmp/c.toml" 2>&1)"
+done
+C='[container.x]\nimage="docker.io/a/b"\n'
+while IFS= read -r bad; do
+    printf '%b' "$bad" > "$tmp/c.toml"
+    ok "refused: $bad" 1 "$(run check -c "$tmp/c.toml")"
+done << BAD
+image = "a/b"
+[thing.x]
+[container]
+[container.x]
+[container.x.y]
+[[container.x]]
+[container.x
+[container.../etc]
+$C$C
+${C}image="docker.io/a/c"
+${C}imgae="x"
+${C}user="a" b
+${C}user="a\\\\\\\\nb"
+${C}user=me
+${C}user="me
+${C}user=["me"]
+[container.x]\nimage="nginx"
+[container.x]\nimage="docker.io/a/b\\\\",\\\\"c"
+[container.x]\nimage="-x.io/a"
+[confext.x]\nimage="ghcr.io/a/b"
+[confext.x]\nimage="ghcr.io/a/b"\nkey="relative.pub"
+[confext.x]\nimage="ghcr.io/a/b"\nkey="/a\\'b"
+[sysext.x]\nsysupdate="a"\nkey="/k"
+[sysext.x]\nsysupdate="--root=/"
+[confext.x]\nsysupdate="a"
+[sysext.x]\nimage="ghcr.io/a/b:c@sha256:$(printf %064d 1)"\nkey="/k"
+[brew.x]\nfile="/B"
+[brew.x]\nfile="/B"\nuser="root"
+[brew.x]\nfile="/B"\nuser="me"\nupgrade="maybe"
+BAD
+ok "no config" 1 "$(run check -c /nonexistent)"
+ok "bad option" 2 "$(run check -z)"
+ok "unknown command" 2 "$(run frobnicate)"
+
+# --- containers ---
+fake podman 'case "$1 $2" in
+"image inspect") case $4 in *Id*) cat "$STOWAH_ROOT/id" 2>/dev/null ;; *Digest*) cat "$STOWAH_ROOT/digest" 2>/dev/null ;; *RepoTags*) echo "${TAGS:-0}" ;; esac ;;
+"pull "*) if [[ -n ${PULL_FAILS:-} ]]; then [[ $* == *newer* && -e $STOWAH_ROOT/id ]]; exit; fi; echo "${NEW:-new}" > "$STOWAH_ROOT/id" ;; esac'
+fake skopeo 'echo "${NEW:-new}" > "$STOWAH_ROOT/id"'
+web() { printf '[container.web]\nimage = "docker.io/a/web:1"\nuser = "%s"\n' "$ME" | config; }
+did() { grep -c "^$1" "$LOG"; }
+fresh
+web
+ok "pull" 0 "$(run sync)"
+ok "pull reports errors even with a copy present" 1 "$(did 'podman pull -q --policy=always docker.io/a/web:1')"
+fresh
+web
+echo old > "$tmp/root/id"
+run sync > /dev/null
+ok "removes the copy it replaced" 1 "$(did 'podman rmi old')"
+fresh
+web
+echo old > "$tmp/root/id"
+TAGS=1 run sync > /dev/null
+ok "keeps an old copy with another name" 0 "$(did 'podman rmi')"
+fresh
+web
+echo new > "$tmp/root/id"
+run sync > /dev/null
+ok "unchanged removes nothing" 0 "$(did 'podman rmi')"
+fresh
+web
+e=$tmp/root/usr/lib/stowah/container/web
+mkdir -p "$e"
+echo '{}' > "$e/manifest.json"
+run sync > /dev/null
+ok "embedded: copied, not pulled" "1 0" "$(did "skopeo copy -q --preserve-digests dir:$e containers-storage:docker.io/a/web:1") $(did 'podman pull')"
+: > "$LOG"
+echo "sha256:$(sha256sum < "$e/manifest.json" | cut -d' ' -f1)" > "$tmp/root/digest"
+run sync > /dev/null
+ok "embedded: same digest is left alone" 0 "$(did 'skopeo copy')"
+fresh
+{
+    printf '[container.one]\nimage = "docker.io/a/1"\nuser = "%s"\n' "$ME"
+    printf '[brew.b]\nfile = "/nonexistent"\nuser = "%s"\n' "$ME"
+    printf '[container.two]\nimage = "docker.io/a/2"\nuser = "%s"\n' "$ME"
+} | config
+ok "one failure fails the run" 1 "$(run sync)"
+ok "but not the items after it" 2 "$(did 'podman pull')"
+ok "one item alone" "0 1" "$(
+    : > "$LOG"
+    run sync container.two
+) $(did 'podman pull')"
+ok "unlisted item" 1 "$(run sync container.three)"
+fresh
+web
+ok "a failed pull fails" 1 "$(PULL_FAILS=1 run sync)"
+echo old > "$tmp/root/id"
+ok "with an old copy too" 1 "$(PULL_FAILS=1 run sync)"
+fresh
+web
+mkdir -p "$tmp/root/var/lib/stowah"
+(
+    flock 9
+    run sync > "$tmp/rc"
+) 9> "$tmp/root/var/lib/stowah/lock"
+ok "two at once" 1 "$(cat "$tmp/rc")"
+
+# --- Homebrew ---
+fake brew 'case $1 in bundle) exit "${BREW_RC:-0}" ;; esac'
+fresh
+echo 'brew "jq"' > "$tmp/Brewfile"
+printf '[brew.b]\nfile = "%s"\nuser = "%s"\n' "$tmp/Brewfile" "$ME" | config
+ok "brew bundle" "0 1 0" "$(run sync) $(did "brew bundle install --file=$tmp/Brewfile") $(did 'brew upgrade')"
+echo 'upgrade = true' >> "$tmp/root/etc/stowah.toml"
+run sync > /dev/null
+ok "brew upgrade" 1 "$(did 'brew upgrade')"
+ok "brew fails" 1 "$(BREW_RC=1 run sync)"
+
+# --- extensions through systemd-sysupdate ---
+fake sysupdate 'exit "${UP_RC:-0}"'
+fake systemd-sysext '[[ $1 != status ]] || echo "[{\"hierarchy\":\"/opt\",\"extensions\":\"none\"},{\"hierarchy\":\"/usr\",\"extensions\":[\"${MERGED:-t}\"]}]"; exit "${EXT_RC:-0}"'
+export STOWAH_SYSUPDATE="$tmp/bin/sysupdate"
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+ok "sysupdate" "0 1 1" "$(run sync) $(did 'sysupdate --component=t update') $(did 'systemd-sysext refresh')"
+: > "$LOG"
+ok "a failed update still merges what is there" "1 1" "$(UP_RC=1 run sync) $(did 'systemd-sysext refresh')"
+ok "left out of the merge fails" 1 "$(MERGED=other run sync)"
+ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
+
+echo "unit: $pass passed, $fail failed"
+[[ $fail == 0 ]]

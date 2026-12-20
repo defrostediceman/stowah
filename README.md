@@ -1,0 +1,131 @@
+# stowah
+
+One bash script that reads one config file, fetches what it lists, checks it, and puts it where it runs.
+For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and software has to land in `/var`.
+
+| Kind | Fetched with | Goes to |
+|---|---|---|
+| `container` | Podman, or a copy embedded in the OS image | a user's Podman storage |
+| `confext` | skopeo, from any OCI registry, public or private | `/var/lib/confexts`, merged into `/etc` |
+| `sysext` | the same, or systemd-sysupdate | `/var/lib/extensions`, merged into `/usr` |
+| `brew` | Homebrew, from a Brewfile | Homebrew's prefix |
+
+## Use
+
+```toml
+# /etc/stowah.toml
+[container.web]
+image = "docker.io/library/nginx:stable"
+user = "core"
+
+[confext.myhost]
+image = "ghcr.io/me/confext-myhost:main"
+key = "/usr/share/pki/me.pub"
+check = "systemctl is-active sshd"
+
+[brew.cli]
+file = "/usr/share/me/Brewfile"
+user = "core"
+```
+
+```sh
+stowah sync                     # fetch & apply everything; safe to run again
+stowah sync container.web       # one item
+stowah status
+stowah rollback confext.myhost  # the previous version, until a newer one is published
+stowah check                    # check the config & change nothing
+stowah embed                    # while building an OS image: include the listed containers
+```
+
+`stowah.timer` runs `stowah sync` daily. One item failing does not stop the others, and the run then exits 1.
+
+## Install
+
+Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podman or Homebrew if you list those kinds.
+On Fedora, `systemd-dissect` is in `systemd-container`.
+
+Take `stowah` and its units from a [release](https://github.com/defrostediceman/stowah/releases), or run `just install`.
+Then `systemctl enable stowah.service stowah.timer`: the service also runs at boot, which puts newly embedded containers
+in place after an OS update.
+
+## Config
+
+`/etc/stowah.toml`, or else `/usr/lib/stowah/stowah.toml`. It is TOML, but only `[kind.name]` tables holding one-line
+strings without escapes, `true` and `false`. Anything else is an error, and so is a setting stowah does not know.
+
+| Setting | Kinds | |
+|---|---|---|
+| `image` | container, confext, sysext | Full reference, with the registry |
+| `user` | container, brew | Who it is for. Containers default to root; Homebrew needs a user |
+| `key` | confext, sysext | Full path of the sigstore public key that signed the image. Required with `image` |
+| `check` | confext, sysext | A shell command that must succeed after the merge |
+| `sysupdate` | sysext | Instead of `image` and `key`: a systemd-sysupdate component that installs an extension of this name |
+| `file` | brew | Full path of the Brewfile |
+| `upgrade` | brew | `true` also upgrades every other installed package |
+
+A container for a user other than root needs that user to have a session or lingering (`loginctl enable-linger`).
+Container images are checked by the machine's own `/etc/containers/policy.json`.
+
+## Extensions
+
+The image is an OCI artifact holding one file, a disk image with `extension-release.NAME` inside, where `NAME` is the
+item's name:
+
+```sh
+podman artifact add ghcr.io/me/confext-myhost:main myhost.raw
+podman artifact push ghcr.io/me/confext-myhost:main
+skopeo copy --sign-by-sigstore-private-key me.private \
+    docker://ghcr.io/me/confext-myhost:main docker://ghcr.io/me/confext-myhost:main
+```
+
+Skopeo only writes the signature if `registries.d` has `use-sigstore-attachments: true` for that registry.
+
+An extension can replace any file in `/etc` or `/usr`, so a new version is kept only if:
+
+- its signature matches `key`. There is no setting to skip that;
+- on a machine with SELinux, every file in it has a label. Without labels a confext can block every login;
+- systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
+- `/etc` is still writable, if it was before;
+- `check` succeeds within five minutes.
+
+Until then it is merged from `/run`, which a reboot clears, so a crash or power cut comes back up on the version before.
+A version that fails goes back at once. One that failed `check`, or that you rolled back, is held back until a newer one
+is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
+
+With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. Stowah only makes sure the extension
+is merged and runs `check`: it does not look at labels, go back or roll back.
+
+### Keeping /etc writable
+
+A merged confext makes `/etc` read-only unless systemd is told otherwise (systemd 262):
+
+```ini
+# /etc/systemd/confext.conf.d/60-mutable.conf, or the same under /usr/lib
+[ConfExt]
+Mutable=yes
+```
+
+Changes made to `/etc` while merged then live in `/var/lib/extensions.mutable/etc`. `Mutable=ephemeral` also keeps it
+writable, but drops every change, new users and passwords included, at each update and reboot.
+
+## Private registries
+
+For root's downloads, point `REGISTRY_AUTH_FILE` at a login file, such as a systemd credential:
+
+```ini
+# /etc/systemd/system/stowah.service.d/login.conf
+[Service]
+LoadCredentialEncrypted=registry:/etc/credstore.encrypted/registry
+Environment=REGISTRY_AUTH_FILE=%d/registry
+```
+
+It is not passed to other users' Podman, which uses that user's own login.
+
+## Development
+
+`just ci` runs everything: `lint` (shellcheck & shfmt), `test` (fast, with outside programs faked) and `test-system`
+(real signatures, registry and systemd in a throwaway privileged container, so it needs sudo).
+
+## License
+
+Apache-2.0

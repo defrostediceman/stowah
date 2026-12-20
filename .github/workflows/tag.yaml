@@ -1,0 +1,23 @@
+name: Tag
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tag
+  cancel-in-progress: false
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: defrostediceman/actions/checkout@main
+        with:
+          fetch-depth: 0
+      - uses: defrostediceman/actions/release-tag@main
+        with:
+          floor: v0.0.0

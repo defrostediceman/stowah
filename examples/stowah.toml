@@ -1,0 +1,23 @@
+# Every kind stowah knows. Copy what you need to /etc/stowah.toml.
+
+# A container image, kept up to date in a user's Podman storage (root by default).
+[container.web]
+image = "docker.io/library/nginx:stable"
+user = "core"
+
+# A private configuration extension. `check` must succeed after the merge, or the
+# previous version comes back.
+[confext.myhost]
+image = "ghcr.io/me/confext-myhost:main"
+key = "/usr/share/pki/me.pub"
+check = "systemctl is-active sshd"
+
+# A public system extension that systemd-sysupdate already knows how to fetch.
+[sysext.tools]
+sysupdate = "tools"
+
+# A Brewfile. `upgrade` also upgrades every other installed package.
+[brew.cli]
+file = "/usr/share/me/Brewfile"
+user = "core"
+upgrade = true
