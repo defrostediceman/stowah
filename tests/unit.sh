@@ -161,6 +161,9 @@ ok "sysupdate" "0 1 1" "$(run sync) $(did 'sysupdate --component=t update') $(di
 : > "$LOG"
 ok "a failed update still merges what is there" "1 1" "$(UP_RC=1 run sync) $(did 'systemd-sysext refresh')"
 ok "left out of the merge fails" 1 "$(MERGED=other run sync)"
+echo 'check = "sleep 5 & echo $! > $STOWAH_ROOT/pid"' >> "$tmp/root/etc/stowah.toml"
+ok "what a check leaves running does not block the next run" "0 0" "$(run sync) $(run sync)"
+kill "$(< "$tmp/root/pid")"
 ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
 
 echo "unit: $pass passed, $fail failed"

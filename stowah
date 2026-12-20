@@ -200,7 +200,8 @@ refresh() {
         log "$item: the merge made /etc read-only; see \"Keeping /etc writable\" in the README"
         return 1
     fi
-    [[ -z $check ]] || timeout 5m bash -c "$check" >&2 || {
+    # Without the lock, which anything the check leaves running would hold on to.
+    [[ -z $check ]] || timeout 5m bash -c "$check" >&2 9>&- || {
         log "$item: its check failed: $check"
         return 3
     }
