@@ -209,17 +209,17 @@ fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 ok "the only one is kept, & said loudly" "1 yes 1" "$(NEW=t_1.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_1.raw ]] && echo yes) $(grep -c 'STAYS, as nothing older passes' "$tmp/out")"
 : > "$LOG"
-ok "with no policy set, nothing is checked, as before" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect')"
+ok "with no policy set, nothing is checked, as before" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect.* --mount')"
 POLICY=root=signed+absent run sync > /dev/null
 ok "what the policy took is not checked again" "0 0" "$(
     : > "$LOG"
     POLICY=root=signed+absent run sync
-) $(did 'systemd-dissect')"
+) $(did 'systemd-dissect.* --mount')"
 # the policy as systemd reads it: spaces around =, an indented key, a header with spaces after it
 : > "$LOG"
 ok "ImagePolicy = with spaces" "0 1" "$(NEW=t_5.raw CONF='[SysExt]  \n   ImagePolicy = root=signed+absent  \n' run sync) $(did 'systemd-dissect --image-policy=root=signed+absent --mount')"
 : > "$LOG"
-ok "another section's is not taken" "0 0" "$(NEW=t_6.raw CONF='[ConfExt]\nImagePolicy=root=signed+absent\n[SysExt]\n' run sync) $(did 'systemd-dissect')"
+ok "another section's is not taken" "0 0" "$(NEW=t_6.raw CONF='[ConfExt]\nImagePolicy=root=signed+absent\n[SysExt]\n' run sync) $(did 'systemd-dissect.* --mount')"
 mkdir -p "$tmp/root/etc/systemd/sysext.conf.d" && printf '# ImagePolicy=root=signed\n' > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
 ok "with no systemd-analyze, a commented-out policy does not stop it" 0 "$(STOWAH_ANALYZE=/nonexistent run sync)"
 printf '[SysExt]\n  ImagePolicy = root=signed+absent\n' > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
@@ -275,6 +275,28 @@ ok "list fails after the update: the refused image is left, said, & the run fail
 rm -f "$tmp/root/updated"
 ok "the next run checks it again & removes it" "1 t_1.raw" "$(REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 ok "& then all is well" 0 "$(POLICY=root=signed+absent run sync)"
+# list fails after the update: another item's refused link is not this one's to touch
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" "$tmp/root/srv" && : > "$tmp/root/srv/o_1.raw" && : > "$tmp/root/srv/o_2.raw" && ln -s ../../../srv/o_2.raw "$ext/o.raw"
+ok "list fails after the update: another item's refused link stays as it is" "1 ../../../srv/o_2.raw 1" "$(LIST_FAIL_AFTER=1 REFUSE='*o_2.raw' POLICY=root=signed+absent run sync) $(readlink "$ext/o.raw") $(grep -c 'o.raw is refused, .*(it could not tell)' "$tmp/out")"
+# what the policy took is checked again if the image or the systemd that reads it changes
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" && : > "$ext/t_1.raw"
+POLICY=root=signed+absent run sync > /dev/null
+: > "$LOG"
+touch -d '-1 day' "$ext/t_1.raw"
+ok "a changed image is checked again" 1 "$(
+    POLICY=root=signed+absent run sync > /dev/null
+    did 'systemd-dissect.* --mount --read-only .*t_1.raw'
+)"
+: > "$LOG"
+ok "another OS release checks again" 1 "$(
+    mkdir -p "$tmp/root/usr/lib" && echo VERSION_ID=99 > "$tmp/root/usr/lib/os-release"
+    POLICY=root=signed+absent run sync > /dev/null
+    did 'systemd-dissect.* --mount --read-only .*t_1.raw'
+)"
 # a versioned directory, NAME.raw.v
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
@@ -310,7 +332,7 @@ fresh
 : > "$tmp/k.pub"
 printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" | config
 mkdir -p "$tmp/root/etc/systemd/sysext.conf.d" && printf '[SysExt]\nImagePolicy=root=signed+absent\n' > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
-ok "fetched, with no systemd-analyze & a policy: refused, never mounted without it" "1 0 1" "$(STOWAH_ANALYZE=/nonexistent run sync) $(did 'systemd-dissect') $(grep -c 'systemd-analyze is missing' "$tmp/out")"
+ok "fetched, with no systemd-analyze & a policy: refused, never mounted without it" "1 0 1" "$(STOWAH_ANALYZE=/nonexistent run sync) $(did 'systemd-dissect.* --mount') $(grep -c 'systemd-analyze is missing' "$tmp/out")"
 
 echo "unit: $pass passed, $fail failed"
 [[ $fail == 0 ]]

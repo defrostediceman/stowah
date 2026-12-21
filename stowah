@@ -376,12 +376,12 @@ component_files() {
 # policy refuses would stop every image of its kind from merging at boot, so it is taken out again: a link goes back
 # to what it pointed at (or is removed, the image kept), and a file of the component is deleted only if an older one
 # of the component in the same directory, which the policy takes, is still there. Every image there is checked,
-# whatever its name, until the policy has taken it: what it took is kept in STATE/KIND.approved, for this policy &
-# these certificates, so an image left unchecked by a run that failed is checked by the next. What is the component's,
+# whatever its name, until the policy has taken it: what it took is kept in STATE/KIND.approved, for this policy,
+# these certificates, this systemd-dissect & this OS, so an image left unchecked by a run that failed is checked by the next. What is the component's,
 # systemd-sysupdate says.
 sync_sysupdate() {
     local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy dir in=extensions e f target older files
-    local stamp approved known=yes id
+    local stamp approved known=yes id note
     local -A was=() was_link=() before=() after=() ok=() seen=()
     [[ $kind == sysext ]] || in=confexts
     dir=$ROOT/var/lib/$in
@@ -409,6 +409,8 @@ sync_sysupdate() {
         approved=$STATE/$kind.approved
         stamp=$({
             printf '%s\n' "$policy"
+            systemd-dissect --version 2> /dev/null | head -n1 || true
+            cat -- "$ROOT/usr/lib/os-release" 2> /dev/null || true
             for f in "$ROOT"/usr/lib/verity.d/*; do cat -- "$f" 2> /dev/null || true; done
         } | sha)
         if [[ -f $approved && $(head -n1 "$approved") == "$stamp" ]]; then
@@ -421,15 +423,17 @@ sync_sysupdate() {
             [[ $e == "$dir"/*.raw || $e == "$dir"/*.raw.v/* ]] || continue
             target=$(realpath -m -- "$e")
             [[ -f $target ]] || continue
-            id=$(stat -c '%d:%i %s %Y %n' -- "$target")
+            id=$(stat -c '%d:%i %s %Y %Z %W %n' -- "$target")
             [[ -z ${ok[$id]-} ]] || continue
             if policy_trusted "$kind" "$name" "$target" "$policy"; then
                 ok[$id]=1
                 continue
             fi
             rc=1
-            if [[ -L $e && $known == yes && -z ${after[$target]-} ]]; then
-                log "$item: ${e#"$ROOT"} is refused, but systemd-sysupdate does not list ${target#"$ROOT"} as component $component's, so it is left: every $kind merge fails until it is removed"
+            note=""
+            [[ $known == yes ]] || note=" (it could not tell)"
+            if [[ -L $e && ($known == no || -z ${after[$target]-}) ]]; then
+                log "$item: ${e#"$ROOT"} is refused, but systemd-sysupdate does not list ${target#"$ROOT"} as component $component's$note, so it is left: every $kind merge fails until it is removed"
                 continue
             elif [[ -L $e ]]; then
                 # back to the link as it was, if what it named is still there & passes
@@ -469,7 +473,7 @@ sync_sysupdate() {
         done
         {
             echo "$stamp"
-            for id in "${!ok[@]}"; do [[ -e ${id#* * * } ]] && printf '%s\n' "$id"; done
+            for id in "${!ok[@]}"; do [[ -e ${id#* * * * * } ]] && printf '%s\n' "$id"; done
         } > "$approved.new" && mv -f "$approved.new" "$approved"
     fi
     refresh "$item" || rc=1
