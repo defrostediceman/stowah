@@ -263,20 +263,47 @@ check_policy() {
 # Mount RAW under POLICY trusting only the certificates of /usr/lib/verity.d, as the merge in the initramfs does:
 # the ones in /etc, /run & /usr/local are not there. policy_trusted KIND NAME RAW POLICY
 policy_trusted() (
-    kind=$1 name=$2 raw=$3 policy=$4
-    probe=$(mktemp -d "$STATE/mnt.XXXXXX") || die "$kind.$name: cannot make a mount point"
-    trap 'rmdir "$probe"' EXIT
+    kind=$1 name=$2 raw=$3 policy=$4 rc=0
+    # 0: taken; 3: systemd-dissect refused it; 2: it could not be tried, which says nothing of the image
+    probe=$(mktemp -d "$STATE/mnt.XXXXXX") || {
+        log "$kind.$name: cannot make a mount point to check it"
+        exit 2
+    }
+    trap 'rmdir "$probe" 2> /dev/null || true' EXIT
     # shellcheck disable=SC2016 # expanded by the inner shell, from its arguments
     unshare --mount --propagation private bash -c '
         usr=$(realpath -m "$1/usr/lib/verity.d")
         for d in "$1"/etc/verity.d "$1"/run/verity.d "$1"/usr/local/lib/verity.d; do
             [[ -d $d && $(realpath -m "$d") != "$usr" ]] || continue
-            mount -t tmpfs -o ro,mode=0755 none "$d" || exit 1
+            mount -t tmpfs -o ro,mode=0755 none "$d" || exit 2
         done
-        systemd-dissect ${2:+--image-policy="$2"} --mount --read-only "$3" "$4" && systemd-dissect --umount "$4"' \
-        - "$ROOT" "$policy" "$raw" "$probe" >&2 ||
-        die "$kind.$name: refused under the image policy of this machine${policy:+, $policy,} trusting only /usr/lib/verity.d, as the boot does (is it signed for a certificate the machine ships?)"
+        systemd-dissect ${2:+--image-policy="$2"} --mount --read-only "$3" "$4" || exit 3
+        # the namespace takes the mount down with it
+        systemd-dissect --umount "$4" || true' \
+        - "$ROOT" "$policy" "$raw" "$probe" >&2 || rc=$?
+    case $rc in
+        0) ;;
+        3)
+            log "$kind.$name: refused under the image policy of this machine${policy:+, $policy,} trusting only /usr/lib/verity.d, as the boot does (is it signed for a certificate the machine ships?)"
+            exit 3
+            ;;
+        *)
+            log "$kind.$name: could not be checked under the image policy (the check itself failed): nothing is changed for it"
+            exit 2
+            ;;
+    esac
 )
+
+# policy_trusted, & a refusal tried once more, as a loop device or udev can fail for a moment: what a refusal removes
+# is removed only if it is refused twice
+policy_check() {
+    local rc=0
+    policy_trusted "$@" || rc=$?
+    [[ $rc == 3 ]] || return "$rc"
+    rc=0
+    policy_trusted "$@" || rc=$?
+    return "$rc"
+}
 
 # Refuse an image that would merge wrongly, before it is live: one the machine's image policy refuses, as a
 # wrongly signed one, would stop every image of its kind from merging at boot.
@@ -381,7 +408,7 @@ component_files() {
 # systemd-sysupdate says.
 sync_sysupdate() {
     local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy dir in=extensions e f target older files
-    local stamp approved known=yes id note
+    local stamp approved known=yes id note prc
     local -A was=() was_link=() before=() after=() ok=() seen=()
     [[ $kind == sysext ]] || in=confexts
     dir=$ROOT/var/lib/$in
@@ -425,11 +452,15 @@ sync_sysupdate() {
             [[ -f $target ]] || continue
             id=$(stat -c '%d:%i %s %Y %Z %W %n' -- "$target")
             [[ -z ${ok[$id]-} ]] || continue
-            if policy_trusted "$kind" "$name" "$target" "$policy"; then
+            prc=0
+            policy_check "$kind" "$name" "$target" "$policy" || prc=$?
+            if [[ $prc == 0 ]]; then
                 ok[$id]=1
                 continue
             fi
             rc=1
+            # not checked: left as it is, & checked again by the next run, as it is not approved
+            [[ $prc == 3 ]] || continue
             note=""
             [[ $known == yes ]] || note=" (it could not tell)"
             if [[ -L $e && ($known == no || -z ${after[$target]-}) ]]; then
@@ -437,9 +468,14 @@ sync_sysupdate() {
                 continue
             elif [[ -L $e ]]; then
                 # back to the link as it was, if what it named is still there & passes
-                if [[ -n ${was_link[$e]-} && ${was[$e]} != "$target" && -f ${was[$e]} ]] &&
-                    policy_trusted "$kind" "$name" "${was[$e]}" "$policy" 2> /dev/null &&
-                    ln -sfnT -- "${was_link[$e]}" "$e" && [[ -e $e ]]; then
+                prc=1
+                if [[ -n ${was_link[$e]-} && ${was[$e]} != "$target" && -f ${was[$e]} ]]; then
+                    prc=0
+                    policy_trusted "$kind" "$name" "${was[$e]}" "$policy" 2> /dev/null || prc=$?
+                fi
+                if [[ $prc == 2 ]]; then
+                    log "$item: ${e#"$ROOT"} is left as it is: ${was[$e]#"$ROOT"}, to go back to, could not be checked"
+                elif [[ $prc == 0 ]] && ln -sfnT -- "${was_link[$e]}" "$e" && [[ -e $e ]]; then
                     if [[ -n ${after[$target]-} ]]; then
                         rm -f -- "$target"
                         log "$item: ${e#"$ROOT"} points at ${was[$e]#"$ROOT"} again; removed ${target#"$ROOT"}, which systemd-sysupdate installed"

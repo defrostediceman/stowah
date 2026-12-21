@@ -197,8 +197,9 @@ touch "$STOWAH_ROOT/updated"
 [[ -z ${LINKV:-} ]] || { d=$STOWAH_ROOT/var/lib; mkdir -p "$d/extensions.d" "$d/extensions" && : > "$d/extensions.d/t_$LINKV.raw" && ln -sfn "../extensions.d/t_$LINKV.raw" "$d/extensions/t.raw"; }'
 fake systemd-analyze '[[ $1 == cat-config ]] || exit 0; if [[ -n ${CONF:-} ]]; then printf "%b" "$CONF"; elif [[ -n ${POLICY:-} ]]; then printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"; fi'
 fake systemd-dissect 'm=${*: -1} raw=${*: -2:1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; [[ -z ${REFUSE:-} || $1 == --umount || $raw != $REFUSE ]] || exit 1
+[[ -z ${FLAKY:-} || -e $FLAKY || " $* " != *" --mount "* ]] || { : > "$FLAKY"; exit 1; }
 exit "${DISSECT_RC:-0}"'
-fake unshare 'shift 3; exec "$@"'
+fake unshare '[[ -z ${UNSHARE_RC:-} ]] || exit "$UNSHARE_RC"; shift 3; exec "$@"'
 fake mountpoint '[[ ${*: -1} == */mnt.* && -e ${*: -1}/usr ]]'
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
@@ -297,6 +298,15 @@ ok "another OS release checks again" 1 "$(
     POLICY=root=signed+absent run sync > /dev/null
     did 'systemd-dissect.* --mount --read-only .*t_1.raw'
 )"
+# a check that could not run changes nothing; a refusal is believed only when it comes twice
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" && : > "$ext/t_1.raw"
+POLICY=root=signed+absent run sync > /dev/null
+ok "the check cannot run: the new image is left, said, & the run fails" "1 t_1.raw t_2.raw 1" "$(UNSHARE_RC=1 NEW=t_2.raw REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c 'could not be checked' "$tmp/out")"
+rm -f "$tmp/flake"
+ok "a refusal that does not come again: kept" "0 t_1.raw t_2.raw" "$(FLAKY=$tmp/flake POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+ok "a refusal twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_3.raw REFUSE='*t_3.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 # a versioned directory, NAME.raw.v
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
