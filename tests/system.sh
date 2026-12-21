@@ -210,6 +210,97 @@ ok "one trusted only in /etc/verity.d, which the boot has not, is refused" "1 on
 ok "though systemd would merge it now" yes "$(mkdir -p m2 && systemd-dissect --image-policy=root=signed+absent --mount --read-only sig.raw m2 > /dev/null 2>&1 && systemd-dissect --umount m2 && echo yes)"
 rm /etc/systemd/confext.conf.d/70-signed.conf /etc/verity.d/other.crt
 
+# --- a kernel-bound sysext: the running kernel's merges, the next kernel's waits beside it ---
+# The host's os-release says the running kernel, as a base that sets SYSEXT_LEVEL does; the images name the host's ID,
+# since systemd takes ID=_any as compatible with any level.
+k=$(uname -r) next=99.1.0-1.test
+host_id=$(sed -n 's/^ID=//p' /usr/lib/os-release | tr -d '"')
+osr=$(cat /etc/os-release)
+rm -f /etc/os-release && printf '%s\nSYSEXT_LEVEL=%s\n' "$osr" "$k" > /etc/os-release
+# publish_kernel K TEXT: drv for kernel K, at the tag K
+publish_kernel() {
+    local t
+    t=$(mktemp -d -p "$work")
+    mkdir -p "$t/usr/share" "$t/usr/lib/extension-release.d"
+    echo "$2" > "$t/usr/share/drv.txt"
+    printf 'ID=%s\nSYSEXT_LEVEL=%s\n' "$host_id" "$1" > "$t/usr/lib/extension-release.d/extension-release.drv-$1"
+    rm -f drv.raw
+    mksquashfs "$t" drv.raw -quiet -no-progress -all-root -xattrs-exclude '^security.selinux' \
+        -xattrs-add security.selinux=system_u:object_r:usr_t:s0 > /dev/null || exit 1
+    podman artifact rm "$reg/drv:$1" > /dev/null 2>&1
+    podman artifact add "$reg/drv:$1" drv.raw > /dev/null && podman artifact push -q "$reg/drv:$1" > /dev/null || exit 1
+    skopeo --insecure-policy --registries.d rd copy -q --sign-by-sigstore-private-key good.private \
+        --sign-passphrase-file pw "docker://$reg/drv:$1" "docker://$reg/drv:$1" || exit 1
+}
+printf '[sysext.drv]\nimage = "%s/drv:{kernel}"\nkey = "/var/lib/keys/good.pub"\nkernel = true\n' $reg > /etc/stowah.toml
+drv() { cat /usr/share/drv.txt 2> /dev/null || echo none; }
+merged() { systemd-sysext status --json=short | jq -r '[.[] | .extensions | arrays | .[]] | join(" ")'; }
+publish_kernel "$k" running
+ok "the running kernel's merges" "0 running" "$(run sync) $(drv)"
+publish_kernel "$next" next
+ok "the next kernel's is fetched" "0 yes" "$(run fetch --kernel $next sysext.drv) $([[ -L /var/lib/extensions/drv-$next.raw ]] && echo yes)"
+ok "but not merged" running "$(drv)"
+systemd-sysext refresh --always-refresh=yes > /dev/null 2>&1
+ok "a refresh, as at boot, leaves it out & keeps the running kernel's" "running no" "$(drv) $([[ " $(merged) " == *" drv-$next "* ]] && echo yes || echo no)"
+ok "status: both kernels" "2 1" "$(stowah status | grep -c '^sysext.drv (') $(stowah status | grep -c "($next) .*waits for that kernel")"
+ok "fetching again does nothing" "0 1" "$(run fetch --kernel $next) $(grep -c "up to date for kernel $next" out)"
+ok "a kernel with no image fails" "1 no" "$(run fetch --kernel 98.0-1.test) $([[ -e /var/lib/extensions/drv-98.0-1.test.raw ]] && echo yes || echo no)"
+# --- signed only: an image is linked only if this machine & the next OS (--trust-root) both take it ---
+publish_kernel_signed() { # K TEXT CERT: drv for kernel K as a disk image whose root hash is signed for CERT
+    local t d
+    t=$(mktemp -d -p "$work") d=$(mktemp -d -p "$work")
+    mkdir -p "$t/usr/share" "$t/usr/lib/extension-release.d"
+    echo "$2" > "$t/usr/share/drv.txt"
+    printf 'ID=%s\nSYSEXT_LEVEL=%s\n' "$host_id" "$1" > "$t/usr/lib/extension-release.d/extension-release.drv-$1"
+    printf '%s\n' "[Partition]" "Type=root" "Format=erofs" "CopyFiles=/usr/" "Verity=data" "VerityMatchKey=root" "Minimize=best" > "$d/10.conf"
+    printf '%s\n' "[Partition]" "Type=root-verity" "Verity=hash" "VerityMatchKey=root" "Minimize=best" > "$d/20.conf"
+    printf '%s\n' "[Partition]" "Type=root-verity-sig" "Verity=signature" "VerityMatchKey=root" > "$d/30.conf"
+    rm -f drv.raw
+    SYSTEMD_REPART_MKFS_OPTIONS_EROFS="--file-contexts=/etc/selinux/targeted/contexts/files/file_contexts" systemd-repart \
+        --empty=create --size=auto --dry-run=no --offline=yes --root="$t" --definitions="$d" \
+        --private-key="$3.key" --certificate="$3.crt" drv.raw > /dev/null 2>&1 || exit 1
+    podman artifact rm "$reg/drv:$1" > /dev/null 2>&1
+    podman artifact add "$reg/drv:$1" drv.raw > /dev/null && podman artifact push -q "$reg/drv:$1" > /dev/null || exit 1
+    skopeo --insecure-policy --registries.d rd copy -q --sign-by-sigstore-private-key good.private \
+        --sign-passphrase-file pw "docker://$reg/drv:$1" "docker://$reg/drv:$1" || exit 1
+}
+openssl req -quiet -new -x509 -newkey rsa:2048 -nodes -keyout both.key -out both.crt -days 1 -subj "/CN=both" 2> /dev/null
+systemd-sysext unmerge > /dev/null 2>&1 # /usr is writable again, as an OS image is built
+mkdir -p /usr/lib/systemd/sysext.conf.d
+printf '[SysExt]\nImagePolicy=root=signed+absent:usr=signed+absent\n' > /usr/lib/systemd/sysext.conf.d/60-signed.conf
+cp both.crt /usr/lib/verity.d/
+# what the earlier tests linked is unsigned, which this policy refuses: every merge would fail
+rm -f /var/lib/extensions/*.raw
+publish_kernel_signed "$k" running trusted
+ok "signed only, the running kernel's merges" "0 running" "$(run sync sysext.drv) $(drv)"
+mkdir -p next/usr/lib/verity.d next/etc
+cp trusted.crt other.crt both.crt next/usr/lib/verity.d/ # this OS's, which the running kernel's is signed for, too
+printf '[SysExt]\nImagePolicy=root=signed+absent:usr=signed+absent\n' > next/policy.conf
+mkdir -p next/usr/lib/systemd/sysext.conf.d && mv next/policy.conf next/usr/lib/systemd/sysext.conf.d/60-signed.conf
+publish_kernel_signed 97.0-1.test next-os both
+ok "--trust-root: signed for a certificate both trust: linked" "0 yes" "$(run fetch --kernel 97.0-1.test --trust-root "$work/next" sysext.drv) $([[ -L /var/lib/extensions/drv-97.0-1.test.raw ]] && echo yes)"
+ok "& the running kernel's stays merged" running "$(drv)"
+publish_kernel_signed 96.0-1.test next-only other
+ok "signed only for the next OS's certificate: refused, nothing linked" "1 no 1" "$(run fetch --kernel 96.0-1.test --trust-root "$work/next" sysext.drv) $([[ -e /var/lib/extensions/drv-96.0-1.test.raw || -L /var/lib/extensions/drv-96.0-1.test.raw ]] && echo yes || echo no) $(grep -c 'roll the trust first' out)"
+mkdir -p next2/usr/lib/verity.d && cp other.crt next2/usr/lib/verity.d/
+mkdir -p next2/usr/lib/systemd/sysext.conf.d && cp next/usr/lib/systemd/sysext.conf.d/60-signed.conf next2/usr/lib/systemd/sysext.conf.d/
+publish_kernel_signed 95.0-1.test this-only trusted
+ok "signed only for this OS's: refused by the next OS's policy, nothing linked" "1 no 1" "$(run fetch --kernel 95.0-1.test --trust-root "$work/next2" sysext.drv) $([[ -L /var/lib/extensions/drv-95.0-1.test.raw ]] && echo yes || echo no) $(grep -c "under the image policy of $work/next2" out)"
+ok "a refresh still merges, the linked one for 97 left out" "0 running" "$(
+    systemd-sysext refresh --always-refresh=yes > /dev/null 2>&1
+    echo $?
+) $(drv)"
+# the machine stops trusting what a kept link is signed for: unlinked at the next sync, which goes on
+systemd-sysext unmerge > /dev/null 2>&1
+rm /usr/lib/verity.d/both.crt
+ok "a kept image this machine no longer takes is unlinked at sync" "0 no running" "$(run sync sysext.drv) $([[ -L /var/lib/extensions/drv-97.0-1.test.raw ]] && echo yes || echo no) $(drv)"
+ok "& status says so" 1 "$(stowah status sysext.drv | grep -c '(97.0-1.test) *UNLINKED')"
+systemd-sysext unmerge > /dev/null 2>&1
+rm /usr/lib/systemd/sysext.conf.d/60-signed.conf
+rm -f /var/lib/extensions/drv-*.raw /etc/os-release
+printf '%s\n' "$osr" > /etc/os-release
+systemd-sysext refresh > /dev/null 2>&1
+
 systemd-confext unmerge > /dev/null 2>&1
 systemd-sysext unmerge > /dev/null 2>&1
 echo "system: $pass passed, $fail failed"

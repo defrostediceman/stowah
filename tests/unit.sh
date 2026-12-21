@@ -196,7 +196,14 @@ touch "$STOWAH_ROOT/updated"
 [[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }
 [[ -z ${LINKV:-} ]] || { d=$STOWAH_ROOT/var/lib; mkdir -p "$d/extensions.d" "$d/extensions" && : > "$d/extensions.d/t_$LINKV.raw" && ln -sfn "../extensions.d/t_$LINKV.raw" "$d/extensions/t.raw"; }'
 fake systemd-analyze '[[ $1 == cat-config ]] || exit 0; if [[ -n ${CONF:-} ]]; then printf "%b" "$CONF"; elif [[ -n ${POLICY:-} ]]; then printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"; fi'
-fake systemd-dissect 'm=${*: -1} raw=${*: -2:1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; [[ -z ${REFUSE:-} || $1 == --umount || $raw != $REFUSE ]] || { [[ -z ${HANG:-} ]] || sleep 30; printf "%b\n" "${REFUSE_MSG-<27>$raw: Image does not match image policy.}" >&2; exit "${REFUSE_RC:-1}"; }
+# The release is named for the image's item (t, or for a download STATE/KIND/NAME/DIGEST/new, NAME), & says
+# SYSEXT_LEVEL=K for NAME-K, or else $LEVEL. REFUSE is a glob of images the policy refuses (with REFUSE_MSG,
+# REFUSE_RC, & HANG to take too long), REFUSE_POLICY one policy (for REFUSE_FOR); FLAKY refuses one mount.
+fake systemd-dissect 'm=${*: -1} raw=${*: -2:1} n=t; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }
+[[ $raw != */new ]] || n=$(basename "$(dirname "$(dirname "$raw")")")
+[[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && printf "%s\n" "${LEVEL-SYSEXT_LEVEL=${n#*-}}" > "$m/usr/lib/extension-release.d/extension-release.$n"; }
+[[ -z ${REFUSE:-} || $raw != $REFUSE ]] || { [[ -z ${HANG:-} ]] || sleep 30; printf "%b\n" "${REFUSE_MSG-<27>$raw: Image does not match image policy.}" >&2; exit "${REFUSE_RC:-1}"; }
+[[ -z ${REFUSE_POLICY:-} || " $* " != *" --image-policy=$REFUSE_POLICY "* || $raw != ${REFUSE_FOR:-*} ]] || { echo "<27>$raw: Image does not match image policy." >&2; exit 1; }
 [[ -z ${FLAKY:-} || -e $FLAKY || " $* " != *" --mount "* ]] || { : > "$FLAKY"; echo "<27>$raw: Image does not match image policy." >&2; exit 1; }
 [[ ${DISSECT_RC:-0} == 0 ]] || printf "%b\n" "${DISSECT_ERR-<27>$raw: Image does not match image policy.}" >&2
 exit "${DISSECT_RC:-0}"'
@@ -356,6 +363,155 @@ fresh
 printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" | config
 mkdir -p "$tmp/root/etc/systemd/sysext.conf.d" && printf '[SysExt]\nImagePolicy=root=signed+absent\n' > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
 ok "fetched, with no systemd-analyze & a policy: refused, never mounted without it" "1 0 1" "$(STOWAH_ANALYZE=/nonexistent run sync) $(did 'systemd-dissect.* --mount') $(grep -c 'systemd-analyze is missing' "$tmp/out")"
+
+# --- kernel-bound sysexts: NAME-K for each kernel K ---
+fake uname 'echo "${UNAME:-1.0-1.x86_64}"'
+fake skopeo 'if [[ $1 == inspect ]]; then [[ $* != *"${MISSING:-:none}"* ]] || exit 1; echo "$* ${NEW:-}"; exit; fi
+for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && : > "$d/ab"; }; done'
+fake systemd-sysext '[[ $1 != status ]] || echo "[{\"hierarchy\":\"/usr\",\"extensions\":[\"${MERGED:-nvidia-1.0-1.x86_64}\"]}]"; exit "${EXT_RC:-0}"'
+nv() { printf '[sysext.nvidia]\nimage = "ghcr.io/a/nvidia:{kernel}"\nkey = "%s"\nkernel = true\ncheck = "touch %s"\n' "$tmp/k.pub" "$tmp/checked" | config; }
+ln_of() { readlink "$ext/nvidia-$1.raw" 2> /dev/null | sed "s|^$tmp/root||; s|/[0-9a-f]*/nvidia|/D/nvidia|"; }
+state=$tmp/root/var/lib/stowah/sysext
+fresh
+nv
+ok "kernel = true: the config is taken" 0 "$(run check)"
+while IFS= read -r bad; do
+    printf '%b' "$bad" | config
+    ok "kernel refused: $bad" 1 "$(run check)"
+done << BAD
+[sysext.n]\nimage = "ghcr.io/a/n:main"\nkey = "/k"\nkernel = true
+[sysext.n]\nimage = "ghcr.io/a/n-{kernel}:1"\nkey = "/k"\nkernel = true
+[sysext.n]\nimage = "ghcr.io/a/n:{kernel}"\nkey = "/k"
+[sysext.n]\nsysupdate = "n"\nkernel = true
+[sysext.n]\nimage = "ghcr.io/a/n:{kernel}"\nkey = "/k"\nkernel = "yes"
+[confext.n]\nimage = "ghcr.io/a/n:{kernel}"\nkey = "/k"\nkernel = true
+[sysext.n.x]\nimage = "ghcr.io/a/n:{kernel}"\nkey = "/k"\nkernel = true
+[sysext.n]\nimage = "ghcr.io/{kernel}/n:{kernel}"\nkey = "/k"\nkernel = true
+[sysext.n]\nimage = "ghcr.io/a/n:{kernel}"\nkey = "/k"\nkernel = true\n[sysext.n-open]\nimage = "ghcr.io/a/o:1"\nkey = "/k"
+BAD
+fresh
+nv
+ok "sync: the running kernel's, merged & checked" "0 /var/lib/stowah/sysext/nvidia-1.0-1.x86_64/D/nvidia-1.0-1.x86_64.raw 1 yes" "$(run sync) $(ln_of 1.0-1.x86_64) $(did 'skopeo inspect --raw docker://ghcr.io/a/nvidia:1.0-1.x86_64') $([[ -e $tmp/checked ]] && echo yes)"
+ok "mounted twice, for the policy & to read SYSEXT_LEVEL=K" 2 "$(did 'systemd-dissect.* --mount --read-only .*/nvidia-1.0-1.x86_64/[0-9a-f]*/new')"
+rm -f "$tmp/checked"
+: > "$LOG"
+ok "fetch --kernel K: put in place, not merged, not checked" "0 /var/lib/stowah/sysext/nvidia-2.0-1.x86_64/D/nvidia-2.0-1.x86_64.raw 0 no" "$(run fetch --kernel 2.0-1.x86_64 sysext.nvidia) $(ln_of 2.0-1.x86_64) $(did 'systemd-sysext refresh') $([[ -e $tmp/checked ]] && echo yes || echo no)"
+ok "the running kernel's is left as it was" "/var/lib/stowah/sysext/nvidia-1.0-1.x86_64/D/nvidia-1.0-1.x86_64.raw" "$(ln_of 1.0-1.x86_64)"
+: > "$LOG"
+ok "fetch again: nothing to do" "0 0 0 1" "$(run fetch --kernel=2.0-1.x86_64) $(did 'skopeo copy') $(did 'systemd-sysext refresh') $(grep -c 'up to date for kernel 2.0-1.x86_64' "$tmp/out")"
+ok "status: a line for each kernel" "sysext.nvidia (1.0-1.x86_64) merged|sysext.nvidia (2.0-1.x86_64) waits" "$(
+    run status > /dev/null
+    sed -E 's/ +[0-9a-f]{12},? ?/ /; s/^(.*\)) $/\1 merged/; s/ waits for that kernel/ waits/; s/ +/ /' "$tmp/out" | paste -sd '|'
+)"
+ok "the tag for a kernel is missing: fails, nothing put in place" "1 no" "$(MISSING=nvidia:3.0 run fetch --kernel 3.0-1.x86_64 sysext.nvidia) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
+ok "& says so" 1 "$(grep -c 'is there an image for kernel 3.0-1.x86_64' "$tmp/out")"
+ok "the wrong SYSEXT_LEVEL: refused" "1 no" "$(LEVEL=SYSEXT_LEVEL=9 run fetch --kernel 3.0-1.x86_64) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
+ok "refused under the image policy: nothing put in place" "1 no" "$(DISSECT_RC=1 POLICY=root=signed+absent run fetch --kernel 3.0-1.x86_64) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
+: > "$LOG"
+ok "fetch for the running kernel is sync" "0 1" "$(NEW=2 run fetch --kernel 1.0-1.x86_64 sysext.nvidia) $(did 'systemd-sysext refresh')"
+ok "fetch is for kernel-bound sysexts only" 1 "$(
+    printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah.toml"
+    run fetch --kernel 2.0-1.x86_64 sysext.f
+)"
+ok "--kernel is for fetch only" 1 "$(run sync --kernel 2.0-1.x86_64)"
+ok "--kernel must be a kernel's version" 1 "$(run fetch --kernel ../x)"
+# prune: the running kernel's & the one fetched last of the others
+touch -d '-2 hour' "$state/nvidia-2.0-1.x86_64/fetched"
+ok "a third kernel: the running one's & the two fetched last stay" "0 yes yes yes" "$(run fetch --kernel 3.0-1.x86_64) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
+touch -d '-1 hour' "$state/nvidia-3.0-1.x86_64/fetched"
+ok "a fourth: the other fetched first goes, link & versions" "0 no no yes yes yes" "$(run fetch --kernel 4.0-1.x86_64) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -d $state/nvidia-2.0-1.x86_64 ]] && echo yes || echo no) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-4.0-1.x86_64.raw ]] && echo yes || echo no)"
+# booted into 3.0: 1.0, synced last, is the one to go back to; another item's NAME-* is not this one's
+mkdir -p "$state/nvidia-open-1.0" && echo sysext.nvidia-open > "$state/nvidia-open-1.0/item" && ln -sfn "$state/nvidia-open-1.0/x/nvidia-open-1.0.raw" "$ext/nvidia-open-1.0.raw"
+ok "after a reboot into the next kernel: it & the one before stay" "0 yes yes" "$(UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes)"
+ok "another item whose name starts the same is left alone" "yes yes" "$([[ -d $state/nvidia-open-1.0 ]] && echo yes) $([[ -L $ext/nvidia-open-1.0.raw ]] && echo yes)"
+
+# a running kernel that cannot be one (Debian's '+') stops only the kernel-bound items
+fresh
+nv
+printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah.toml"
+ok "uname with '+': check & status work" "0 0" "$(UNAME=6.12.48+deb13-amd64 run check) $(UNAME=6.12.48+deb13-amd64 run status)"
+ok "sync: the kernel-bound item fails, said, the other is synced" "1 1 1" "$(UNAME=6.12.48+deb13-amd64 MERGED=f run sync) $(grep -c "'6.12.48+deb13-amd64' cannot be a kernel-bound sysext's kernel" "$tmp/out") $(grep -c 'sysext.f: now' "$tmp/out")"
+ok "fetch for such a kernel is refused" 1 "$(run fetch --kernel 6.12.48+deb13-amd64)"
+ok "an empty --kernel= is refused" "1 1" "$(run fetch --kernel=) $(grep -c 'needs a kernel' "$tmp/out")"
+ok "a kernel in capitals is refused" 1 "$(run fetch --kernel 6.1.0-1.FC45)"
+# fetch waits for a run in progress; sync does not
+fresh
+nv
+mkdir -p "$tmp/root/var/lib/stowah"
+(
+    flock 9
+    sleep 2
+) 9> "$tmp/root/var/lib/stowah/lock" &
+sleep 0.5
+ok "sync does not wait for another run" 1 "$(run sync)"
+ok "fetch does" 0 "$(run fetch --kernel 2.0-1.x86_64)"
+wait
+# --trust-root: an image is linked only if this machine & the next OS both take it
+fake systemd-analyze 'for a; do [[ $a != --root=* || ! -e ${a#--root=}/policy ]] || { printf "[SysExt]\nImagePolicy=%s\n" "$(cat "${a#--root=}/policy")"; exit 0; }; done; exit 0'
+here=root=signed+absent there=root=signed+absent:usr=signed+absent
+fresh
+nv
+echo "$here" > "$tmp/root/policy"
+rm -rf "$tmp/next" && mkdir -p "$tmp/next/usr/lib/verity.d" && echo "$there" > "$tmp/next/policy"
+export STOWAH_TRUST_OWNER
+STOWAH_TRUST_OWNER=$(id -u)
+MERGED=nvidia-1.0-1.x86_64 run sync > /dev/null
+: > "$LOG"
+ok "--trust-root: taken by both, linked" "0 yes 2 1 3" "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next") $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes) $(did "systemd-dissect --image-policy=$here --mount --read-only .*/nvidia-2.0-1.x86_64/[0-9a-f]*/new") $(did "systemd-dissect --image-policy=$there --mount --read-only .*/nvidia-2.0-1.x86_64/[0-9a-f]*/new") $(did "mount --bind -o ro $tmp/next/usr/lib/verity.d $tmp/root/usr/lib/verity.d")"
+ok "signed only for the next OS: refused, nothing linked, & said to roll the trust" "1 no 1" "$(REFUSE_POLICY=$here run fetch --kernel 3.0-1.x86_64 --trust-root "$tmp/next") $([[ -e $ext/nvidia-3.0-1.x86_64.raw || -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no) $(grep -c 'roll the trust first' "$tmp/out")"
+ok "refused by the next OS: nothing linked" "1 no" "$(REFUSE_POLICY=$there run fetch --kernel 3.0-1.x86_64 --trust-root "$tmp/next") $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
+ok "fetched before, refused by the next OS now: fails" 1 "$(REFUSE_POLICY=$there REFUSE_FOR='*/nvidia-2.0-1.x86_64/*' run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next")"
+ok "the running kernel's, refused by the next OS: fails, as that boot dissects it too" "1 1" "$(REFUSE_POLICY=$there REFUSE_FOR='*/nvidia-1.0-1.x86_64/*' run fetch --kernel 3.0-1.x86_64 --trust-root "$tmp/next") $(grep -c 'kept for kernel 1.0-1.x86_64 is refused by' "$tmp/out")"
+mkdir -p "$tmp/bare"
+: > "$LOG"
+ok "a trust root with no verity.d: no certificate is trusted there" "0 4" "$(run fetch --kernel 4.0-1.x86_64 --trust-root "$tmp/bare") $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/usr/lib/verity.d")"
+# a kept link this machine refuses now is unlinked at sync, & recorded
+# a check of what is kept that cannot run, or a refusal that does not come again, unlinks nothing
+ok "sync: the check of what is kept cannot run: kept, said, the run fails" "1 yes 1" "$(UNSHARE_RC=1 MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes) $(grep -c 'kept for kernel 2.0-1.x86_64 could not be checked' "$tmp/out")"
+ok "sync: a check that hangs is stopped: kept" "1 yes" "$(HANG=1 STOWAH_DISSECT_TIMEOUT=1 REFUSE='*/nvidia-2.0-1.x86_64/*' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
+ok "sync: a check that hangs says it timed out" "1" "$(grep -c 'systemd-dissect timed out after 1s' "$tmp/out")"
+ok "sync: a loop device that fails, not a refusal: kept" "1 yes" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' REFUSE_MSG='<27>Failed to set up loopback device for x: No such device or address' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
+rm -f "$tmp/flake"
+ok "sync: refused once, not again: kept" "0 yes" "$(FLAKY=$tmp/flake MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
+ok "sync: a kept image this machine refuses is unlinked, the run goes on" "0 no 1" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes || echo no) $(grep -c 'UNLINKED what was kept for kernel 2.0-1.x86_64' "$tmp/out")"
+ok "& status says so" 1 "$(
+    MERGED=nvidia-1.0-1.x86_64 run status > /dev/null
+    grep -c '(2.0-1.x86_64) *UNLINKED' "$tmp/out"
+)"
+# the root hash its signature signs pins the mounts
+fake sfdisk 'echo "{\"partitiontable\":{\"sectorsize\":512,\"partitions\":[{\"start\":0,\"size\":1}]}}"'
+fake skopeo 'if [[ $1 == inspect ]]; then echo "$* ${NEW:-}"; exit; fi
+for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && printf "%s" "${SIGJSON:-}" > "$d/ab"; }; done'
+h=$(printf 'ab%.0s' {1..32})
+: > "$LOG"
+ok "mounts pinned to the signed root hash" "0 5" "$(SIGJSON="{\"rootHash\":\"$h\"}" run fetch --kernel 5.0-1.x86_64 --trust-root "$tmp/next") $(did "systemd-dissect .*--root-hash=$h --mount")"
+rm "$tmp/bin/sfdisk"
+# what is trusted must be root's, & the new OS's own
+ok "--trust-root owned by another: refused" "1 1" "$(STOWAH_TRUST_OWNER=0 run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next") $(grep -c "must be root's" "$tmp/out")"
+install -d -m 0775 "$tmp/gw"
+ok "one that others can write: refused" 1 "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/gw")"
+mkdir -p "$tmp/esc/usr/lib" && ln -s /usr/lib "$tmp/esc/usr/lib/verity.d"
+ok "a verity.d that leads out of it: refused" "1 1" "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/esc") $(grep -c 'leads out of' "$tmp/out")"
+mkdir -p "$tmp/lnk/usr/lib/verity.d" && ln -s /etc/hostname "$tmp/lnk/usr/lib/verity.d/a.crt"
+ok "a verity.d holding links: refused" 1 "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/lnk")"
+mkdir -p "$tmp/root/etc/systemd/sysext.conf.d" && printf '[SysExt]\nImagePolicy=root=signed+absent\n' > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
+ok "this machine's policy in /etc, which the new OS's /etc has not: refused" "1 1" "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next") $(grep -c 'sets its image policy in /etc/systemd/sysext.conf.d/x.conf' "$tmp/out")"
+rm -r "$tmp/root/etc/systemd"
+ok "--trust-root is for fetch, for another kernel, a full path" "1 1 1" "$(run sync --trust-root "$tmp/next") $(run fetch --kernel 1.0-1.x86_64 --trust-root "$tmp/next") $(run fetch --kernel 2.0-1.x86_64 --trust-root next)"
+unset STOWAH_TRUST_OWNER
+# a fetch that was refused leaves no versions behind, once another is put in place
+fresh
+nv
+run sync > /dev/null
+ok "a refused fetch keeps its download for now" "1 yes" "$(REFUSE='*/nvidia-6.0-1.x86_64/*' run fetch --kernel 6.0-1.x86_64) $([[ -d $state/nvidia-6.0-1.x86_64 ]] && echo yes)"
+ok "the next fetch that is put in place removes it" "0 no" "$(run fetch --kernel 7.0-1.x86_64) $([[ -d $state/nvidia-6.0-1.x86_64 ]] && echo yes || echo no)"
+# another item's versions, whose name starts the same, are never cleared as an attempt
+mkdir -p "$state/nvidia-tools/abc" && echo abc > "$state/nvidia-tools/rejected" && ln -sfn abc "$state/nvidia-tools/previous"
+ok "a refused fetch, then one put in place: nvidia-tools' versions stay" "1 0 yes yes yes" "$(REFUSE='*/nvidia-8.0-1.x86_64/*' run fetch --kernel 8.0-1.x86_64) $(run fetch --kernel 9.0-1.x86_64) $([[ -d $state/nvidia-tools/abc ]] && echo yes) $([[ -f $state/nvidia-tools/rejected ]] && echo yes) $([[ -L $state/nvidia-tools/previous ]] && echo yes)"
+# a held-back version still fails the run when what is kept could not be checked
+d=$(echo "inspect --raw docker://ghcr.io/a/nvidia:1.0-1.x86_64 held" | sha256sum | cut -d' ' -f1)
+echo "$d" >> "$state/nvidia-1.0-1.x86_64/rejected"
+ok "held back, & what is kept could not be checked: fails" "1 1" "$(NEW=held UNSHARE_RC=1 run sync) $(grep -c 'holding back' "$tmp/out")"
 
 echo "unit: $pass passed, $fail failed"
 [[ $fail == 0 ]]

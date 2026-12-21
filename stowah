@@ -10,9 +10,13 @@ readonly STATE="$ROOT/var/lib/stowah" EMBEDDED="$ROOT/usr/lib/stowah/container"
 
 usage() {
     cat << 'USAGE'
-usage: stowah COMMAND [-c FILE] [ITEM...]
+usage: stowah COMMAND [-c FILE] [--kernel K [--trust-root DIR]] [ITEM...]
 
   sync      fetch what is new, check it & put it in place
+  fetch     --kernel K: fetch, check & put in place a kernel-bound sysext for kernel K, to merge
+            when K boots: nothing is merged or run now (for K, the running kernel: sync). With
+            --trust-root DIR, such as the staged OS's root, it is checked against DIR's image policy
+            & DIR's /usr/lib/verity.d, which that boot will use, not this one's
   embed     copy the listed container images into an OS image being built
   status    show what is installed
   check     check the config & print it, one setting a line
@@ -36,7 +40,7 @@ declare -A CFG=() SEEN=()
 ITEMS=()
 readonly -A KEYS=(
     ['container']=" image user unit "
-    ['sysext']=" image key check sysupdate "
+    ['sysext']=" image key check sysupdate kernel "
     ['confext']=" image key check "
     ['brew']=" file user upgrade "
 )
@@ -71,6 +75,14 @@ read_config() {
         fi
     done < "$file"
     for item in "${ITEMS[@]}"; do check_item "$item"; done
+    # A kernel-bound NAME is NAME-K on disk: no other sysext may be named so.
+    local other
+    for item in "${ITEMS[@]}"; do
+        [[ $item == sysext.* && $(get "$item" kernel) == true ]] || continue
+        for other in "${ITEMS[@]}"; do
+            [[ $other != sysext."${item#*.}"-* ]] || die "$other: its name could be $item's for a kernel; rename one"
+        done
+    done
 }
 
 get() { printf '%s' "${CFG[$1.$2]:-${3:-}}"; }
@@ -78,6 +90,8 @@ get() { printf '%s' "${CFG[$1.$2]:-${3:-}}"; }
 check_item() {
     local item=$1 image key
     image=$(get "$item" image) key=$(get "$item" key)
+    # {kernel} stands for a kernel's version, which a tag can hold
+    [[ $(get "$item" kernel) != true ]] || image=${image//\{kernel\}/0}
     if [[ -n $image && ! $image =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?$ ]]; then
         die "$item: image must be a full reference, such as ghcr.io/me/app:main"
     fi
@@ -87,6 +101,13 @@ check_item() {
             [[ $(get "$item" unit x.service) =~ ^[A-Za-z0-9@_.-]+\.service$ ]] || die "$item: unit must be a service, such as web.service"
             ;;
         sysext | confext)
+            [[ $(get "$item" kernel false) =~ ^(true|false)$ ]] || die "$item: kernel is true or false"
+            if [[ $(get "$item" kernel) == true ]]; then
+                [[ -z ${CFG[$item.sysupdate]:-} ]] || die "$item: kernel = true needs image & key, not sysupdate"
+                image=$(get "$item" image)
+                [[ $image =~ :[^/@:]*\{kernel\}[^/@:]*$ && ${image%:*} != *\{kernel\}* ]] ||
+                    die "$item: with kernel = true, the image's tag holds {kernel}, such as ghcr.io/me/nvidia:{kernel}"
+            fi
             if [[ -n ${CFG[$item.sysupdate]:-} ]]; then
                 [[ -z $image$key && $(get "$item" sysupdate) =~ ^[A-Za-z0-9_-]+$ ]] ||
                     die "$item: sysupdate is a component name, used without image or key"
@@ -174,8 +195,26 @@ embed_container() {
 # ever points at a version that passed: a new one is tried through /run, which systemd
 # prefers & a reboot clears, so a crash at any point comes back up on the old one.
 
+# A kernel-bound sysext (kernel = true) is NAME-K for kernel K, $KERNEL: an image, a link & versions of its own
+# for each kernel, so that one for the next kernel can wait beside the running one's.
+# K is a tag & a file name, & SYSEXT_LEVEL holds only 0-9, a-z, '.', '_' & '-'
+kernel_ok() {
+    [[ $KERNEL =~ ^[a-z0-9][a-z0-9._-]{0,99}$ ]] ||
+        die "$1: '$KERNEL' cannot be a kernel-bound sysext's kernel (a tag & a SYSEXT_LEVEL: 0-9, a-z, '.', '_' & '-')"
+}
+ext_name() {
+    if [[ $(get "$1" kernel) == true ]]; then kernel_ok "$1" && printf '%s-%s' "${1#*.}" "$KERNEL"; else printf '%s' "${1#*.}"; fi
+}
+image_of() {
+    local image
+    image=$(get "$1" image)
+    [[ $(get "$1" kernel) != true ]] || image=${image//\{kernel\}/$KERNEL}
+    printf '%s' "$image"
+}
+
 ext_dirs() { # sets dir, live & trial for an item
-    local name=${1#*.} in=extensions
+    local name in=extensions
+    name=$(ext_name "$1")
     [[ $1 == sysext.* ]] || in=confexts
     dir=$STATE/${1%%.*}/$name live=$ROOT/var/lib/$in/$name.raw trial=$ROOT/run/$in/$name.raw
 }
@@ -188,7 +227,7 @@ is_rejected() { [[ -e $1/rejected ]] && grep -qxF "$2" "$1/rejected"; }
 # refresh exits 0 even when it had to leave an image out, so ask.
 is_merged() {
     "systemd-${1%%.*}" status --json=short |
-        jq -e --arg n "${1#*.}" 'any(.[]; .extensions | arrays | index([$n]))' > /dev/null
+        jq -e --arg n "$(ext_name "$1")" 'any(.[]; .extensions | arrays | index([$n]))' > /dev/null
 }
 
 # Merge & make sure the machine is still usable. Returns 3 if only the item's check failed.
@@ -222,25 +261,25 @@ run_check() {
 
 # The ImagePolicy= this machine's systemd-sysext or systemd-confext merges by, if it sets one
 host_policy() {
-    local section=SysExt analyze=${STOWAH_ANALYZE:-systemd-analyze} c out
+    local section=SysExt analyze=${STOWAH_ANALYZE:-systemd-analyze} c out root=${2-$ROOT}
     [[ $1 == sysext ]] || section=ConfExt
     # A file that cannot be read may hold the policy: reading it as none would let anything through.
-    for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
-        [[ ! -e $c || (-f $c && -r $c) ]] || die "cannot read ${c#"$ROOT"}, which may set the image policy"
+    for c in "$root"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
+        [[ ! -e $c || (-f $c && -r $c) ]] || die "cannot read ${c#"$root"}, which may set the image policy"
     done
     if ! command -v "$analyze" > /dev/null; then
-        for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
+        for c in "$root"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
             [[ -f $c ]] || continue
             if grep -qE '^[[:space:]]*ImagePolicy[[:space:]]*=' "$c"; then
-                die "systemd-analyze is missing, so the image policy in ${c#"$ROOT"} cannot be read"
+                die "systemd-analyze is missing, so the image policy in ${c#"$root"} cannot be read"
             elif [[ $? != 1 ]]; then
-                die "cannot read ${c#"$ROOT"}, which may set the image policy"
+                die "cannot read ${c#"$root"}, which may set the image policy"
             fi
         done
         return 0
     fi
-    out=$("$analyze" cat-config ${ROOT:+--root="$ROOT"} "systemd/$1.conf" 2> /dev/null) || {
-        for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
+    out=$("$analyze" cat-config ${root:+--root="$root"} "systemd/$1.conf" 2> /dev/null) || {
+        for c in "$root"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
             [[ ! -e $c ]] || die "systemd-analyze cannot read the configuration of systemd-$1, which may set the image policy"
         done
         return 0
@@ -253,18 +292,35 @@ host_policy() {
 }
 
 # The policy to check KIND by: the machine's, or else systemd's own default for KIND, where it names one
-check_policy() {
+check_policy() { # check_policy KIND [ROOT]
     local p
-    p=$(host_policy "$1") || return 1
+    p=$(host_policy "$1" "${2-$ROOT}") || return 1
     # systemd-dissect takes no @name, so its policy as systemd-analyze spells it out
     [[ -n $p ]] || p=$("${STOWAH_ANALYZE:-systemd-analyze}" image-policy "@$1" 2> /dev/null | sed -n 's/^Analyzing policy: //p' || true)
     printf '%s' "$p"
 }
 
+# The root hash a disk image's verity signature partition signs, if it has one: the mounts that follow are pinned to it
+sig_root_hash() {
+    local table start size ss h
+    table=$(sfdisk --json -- "$1" 2> /dev/null) || return 0
+    while read -r start size ss; do
+        h=$(dd if="$1" bs="$ss" skip="$start" count="$size" status=none 2> /dev/null | tr -d '\0' |
+            jq -er '.rootHash | select(test("^[0-9a-f]{64,128}$"))' 2> /dev/null) || continue
+        printf '%s' "$h"
+        return 0
+    done < <(jq -r '.partitiontable as $t | ($t.sectorsize // 512) as $ss | $t.partitions[] |
+        select(.size * $ss <= 1048576) | "\(.start) \(.size) \($ss)"' <<< "$table" 2> /dev/null)
+    return 0
+}
+
 # Mount RAW under POLICY trusting only the certificates of /usr/lib/verity.d, as the merge in the initramfs does:
-# the ones in /etc, /run & /usr/local are not there. policy_trusted KIND NAME RAW POLICY
+# the ones in /etc, /run & /usr/local are not there. With TRUST, the root of another OS, its /usr/lib/verity.d is
+# trusted instead, as that OS's boot will. policy_trusted KIND NAME RAW POLICY [TRUST] [ROOTHASH]
 policy_trusted() (
-    kind=$1 name=$2 raw=$3 policy=$4 rc=0 out="" errors=""
+    kind=$1 name=$2 raw=$3 policy=$4 trust=${5:-} roothash=${6:-} rc=0 out="" errors=""
+    hint="(is it signed for a certificate the machine ships?)"
+    [[ -z $trust ]] || hint="(does that OS trust its certificate?)"
     # 0: taken; 3: systemd-dissect refused it; 2: it could not be tried, which says nothing of the image
     probe=$(mktemp -d "$STATE/mnt.XXXXXX") || {
         log "$kind.$name: cannot make a mount point to check it"
@@ -275,13 +331,22 @@ policy_trusted() (
     out=$(unshare --mount --propagation private bash -c '
         command -v systemd-dissect > /dev/null && command -v timeout > /dev/null || exit 2
         usr=$(realpath -m "$1/usr/lib/verity.d")
+        # the certificates of the OS that will boot it: its own, or none
+        if [[ -n $5 ]]; then
+            mkdir -p "$usr" 2> /dev/null || [[ -d $usr ]] || exit 2
+            if [[ -d $5/usr/lib/verity.d ]]; then
+                mount --bind -o ro "$5/usr/lib/verity.d" "$usr" || exit 2
+            else
+                mount -t tmpfs -o ro,mode=0755 none "$usr" || exit 2
+            fi
+        fi
         for d in "$1"/etc/verity.d "$1"/run/verity.d "$1"/usr/local/lib/verity.d; do
             [[ -d $d && $(realpath -m "$d") != "$usr" ]] || continue
             mount -t tmpfs -o ro,mode=0755 none "$d" || exit 2
         done
         # each line says its level; nothing to answer a password prompt, & a bound on how long it may take
-        SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console-prefixed timeout -k 10 "$5" \
-            systemd-dissect ${2:+--image-policy="$2"} --mount --read-only "$3" "$4" < /dev/null || {
+        SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console-prefixed timeout -k 10 "$7" \
+            systemd-dissect ${2:+--image-policy="$2"} ${6:+--root-hash="$6"} --mount --read-only "$3" "$4" < /dev/null || {
             r=$?
             # 1 is what it exits with for an image it will not mount; anything else, a timeout too, is its own trouble
             [[ $r == 1 ]] && exit 4
@@ -290,7 +355,7 @@ policy_trusted() (
         }
         # the namespace takes the mount down with it
         systemd-dissect --umount "$4" > /dev/null 2>&1 || true' \
-        - "$ROOT" "$policy" "$raw" "$probe" "$DISSECT_TIMEOUT" 2>&1 > /dev/null) || rc=$?
+        - "$ROOT" "$policy" "$raw" "$probe" "$trust" "$roothash" "$DISSECT_TIMEOUT" 2>&1 > /dev/null) || rc=$?
     # A refusal is only what systemd says, as an error, is one; anything else (no loop device, no memory, udev) is not
     # the image's doing. Its debug lines say much on the way that it then gets past, so only errors count.
     if [[ $rc == 5 ]]; then
@@ -305,7 +370,7 @@ policy_trusted() (
     case $rc in
         0) ;;
         3)
-            log "$kind.$name: refused under the image policy of this machine${policy:+, $policy,} trusting only /usr/lib/verity.d, as the boot does (is it signed for a certificate the machine ships?)"
+            log "$kind.$name: refused under the image policy of ${trust:-this machine}${policy:+, $policy,} trusting only ${trust:-}/usr/lib/verity.d, as ${trust:+its }boot does $hint"
             exit 3
             ;;
         *)
@@ -328,17 +393,32 @@ policy_check() {
 
 # Refuse an image that would merge wrongly, before it is live: one the machine's image policy refuses, as a
 # wrongly signed one, would stop every image of its kind from merging at boot.
+# A LEVEL, for a kernel-bound sysext, is the SYSEXT_LEVEL its extension-release must hold.
 inspect_extension() (
-    kind=$1 name=$2 raw=$3
+    kind=$1 name=$2 raw=$3 level=${4:-}
     release=etc/extension-release.d
     [[ $kind == sysext ]] && release=usr/lib/extension-release.d
+    roothash=$(sig_root_hash "$raw")
     policy=$(check_policy "$kind") || exit 1
-    policy_trusted "$kind" "$name" "$raw" "$policy" || exit 1
+    # An image is linked in /var/lib only if this machine merges it too: systemd-sysext dissects every image linked
+    # there, whatever its level, & one it refuses stops the whole merge.
+    policy_trusted "$kind" "$name" "$raw" "$policy" "" "$roothash" || {
+        [[ -z ${TRUST_ROOT:-} ]] || log "$kind.$name: the running OS must trust it too, or its every merge fails: roll the trust first (ship the new certificate beside the old one, in one release, before signing with it)"
+        exit 1
+    }
+    if [[ -n ${TRUST_ROOT:-} ]]; then
+        tpolicy=$(check_policy "$kind" "$TRUST_ROOT") || exit 1
+        policy_trusted "$kind" "$name" "$raw" "$tpolicy" "$TRUST_ROOT" "$roothash" || exit 1
+    fi
     mnt=$(mktemp -d "$STATE/mnt.XXXXXX") || die "$kind.$name: cannot make a mount point"
     trap 'mountpoint -q "$mnt" && systemd-dissect --umount "$mnt"; rmdir "$mnt"' EXIT
-    systemd-dissect ${policy:+--image-policy="$policy"} --mount --read-only "$raw" "$mnt" >&2 ||
+    systemd-dissect ${policy:+--image-policy="$policy"} ${roothash:+--root-hash="$roothash"} --mount --read-only "$raw" "$mnt" >&2 ||
         die "$kind.$name: not a disk image systemd can mount"
     [[ -f $mnt/$release/extension-release.$name ]] || die "$kind.$name: the image has no $release/extension-release.$name"
+    if [[ -n $level ]]; then
+        grep -qxE "SYSEXT_LEVEL=(${level//./\\.}|\"${level//./\\.}\")" "$mnt/$release/extension-release.$name" ||
+            die "$kind.$name: its extension-release does not say SYSEXT_LEVEL=$level, so it is not for kernel $level"
+    fi
     # Files without a label are unreadable to confined programs: a confext like that
     # breaks every login.
     if grep -qw selinuxfs /proc/filesystems; then
@@ -350,7 +430,7 @@ inspect_extension() (
 # Download a signed, single-file OCI artifact: fetch_extension ITEM DIGEST FILE
 fetch_extension() (
     item=$1 digest=$2 out=$3
-    image=$(get "$item" image) key=$(get "$item" key)
+    image=$(image_of "$item") key=$(get "$item" key)
     repo=${image%@*}
     [[ ${repo##*/} != *:* ]] || repo=${repo%:*}
     tmp=$(mktemp -d "$STATE/fetch.XXXXXX")
@@ -369,7 +449,8 @@ fetch_extension() (
 # Try a version & keep it if it passes: activate ITEM HASH. Returns what refresh does.
 # Called with errexit off, so every step that matters is tested.
 activate() {
-    local item=$1 hash=$2 name=${1#*.} dir live trial old rc=0
+    local item=$1 hash=$2 name dir live trial old rc=0
+    name=$(ext_name "$item")
     ext_dirs "$item"
     local l
     for l in "$live" "$trial"; do
@@ -538,30 +619,27 @@ sync_sysupdate() {
     log "$item: up to date"
 }
 
-sync_extension() {
-    local item=$1 kind=${1%%.*} name=${1#*.} dir live trial digest key version rc=0
-    if [[ -n $(get "$item" sysupdate) ]]; then
-        sync_sysupdate "$item" "$(get "$item" sysupdate)"
-        return
-    fi
+# The digest of what the item's image names now
+remote_digest() {
+    local image
+    image=$(image_of "$1")
+    skopeo inspect --raw "docker://$image" | sha || die "$1: cannot read $image${KERNEL_NOTE:-}"
+}
+
+# Download, check & keep version DIGEST, unless it is kept whole already: store_version ITEM DIGEST
+store_version() {
+    local item=$1 digest=$2 kind=${1%%.*} name dir live trial key version level=""
+    name=$(ext_name "$item")
     ext_dirs "$item"
-    # Left by a run that was killed
-    if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then
-        go_back "$item" "$trial"
-        reload_old "$item"
-    fi
-    digest=$(skopeo inspect --raw "docker://$(get "$item" image)" | sha)
+    [[ $(get "$item" kernel) != true ]] || level=$KERNEL
     key=$(sha < "$(get "$item" key)")
     version=$dir/$digest
-    if [[ $(version_of "$live") != "$digest" && $NAMED == no ]] && is_rejected "$dir" "$digest"; then
-        is_merged "$item" || die "$item: ${digest:0:12} was rejected & nothing else is merged; 'stowah sync $item' tries it again"
-        log "$item: holding back ${digest:0:12}, which was rejected; 'stowah sync $item' tries it again"
-        return
-    fi
     if [[ ! -s $version/$name.raw || ! -e $version/key || $(< "$version/key") != "$key" ]]; then
         mkdir -p "$version"
+        # whose attempt this is, so that prune_kernels may clear it if it is never put in place
+        [[ $(get "$item" kernel) != true || -e $dir/attempt ]] || printf '%s\n' "$item" > "$dir/attempt"
         fetch_extension "$item" "$digest" "$version/new"
-        inspect_extension "$kind" "$name" "$version/new" || {
+        inspect_extension "$kind" "$name" "$version/new" "$level" || {
             rm -f "$version/new"
             exit 1
         }
@@ -571,9 +649,47 @@ sync_extension() {
         echo "$key" > "$version/key"
         sync -f "$version"
     fi
+}
+
+# Whose versions these are & when they were last put in place, for prune_kernels: only once they are
+mark_kernel() {
+    local dir live trial
+    [[ $(get "$1" kernel) == true ]] || return 0
+    ext_dirs "$1"
+    printf '%s\n' "$1" > "$dir/item"
+    touch "$dir/fetched"
+}
+
+sync_extension() {
+    local item=$1 name dir live trial digest version rc=0 unchecked=""
+    if [[ -n $(get "$item" sysupdate) ]]; then
+        sync_sysupdate "$item" "$(get "$item" sysupdate)"
+        return
+    fi
+    name=$(ext_name "$item")
+    ext_dirs "$item"
+    # One that could not be checked stays, & fails the run once this kernel's is in place
+    recheck_kernels "$item" || unchecked=1
+    # Left by a run that was killed
+    if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then
+        go_back "$item" "$trial"
+        reload_old "$item"
+    fi
+    digest=$(remote_digest "$item")
+    version=$dir/$digest
+    if [[ $(version_of "$live") != "$digest" && $NAMED == no ]] && is_rejected "$dir" "$digest"; then
+        is_merged "$item" || die "$item: ${digest:0:12} was rejected & nothing else is merged; 'stowah sync $item' tries it again"
+        log "$item: holding back ${digest:0:12}, which was rejected; 'stowah sync $item' tries it again"
+        [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
+        return
+    fi
+    store_version "$item" "$digest"
     if [[ $(readlink "$live" || true) == "$version/$name.raw" ]]; then
         is_merged "$item" || refresh "$item" || die "$item: installed, but not merged or not passing"
+        mark_kernel "$item"
+        prune_kernels "$item"
         log "$item: up to date"
+        [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
         return
     fi
     activate "$item" "$digest" || rc=$?
@@ -584,7 +700,143 @@ sync_extension() {
         exit 1
     fi
     if is_rejected "$dir" "$digest"; then sed -i "/^$digest\$/d" "$dir/rejected"; fi
+    mark_kernel "$item"
+    prune_kernels "$item"
     log "$item: now ${digest:0:12}"
+    [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
+}
+
+# Put a kernel-bound sysext in place for kernel $KERNEL, which is not running: it is checked as sync checks it,
+# under the image policy & for its SYSEXT_LEVEL, & linked, but neither merged nor its check run. systemd-sysext
+# leaves it out until that kernel boots, as the host's SYSEXT_LEVEL differs.
+stage_extension() {
+    local item=$1 name dir live trial digest version old
+    name=$(ext_name "$item")
+    ext_dirs "$item"
+    if [[ -e $live || -L $live ]] && [[ $(readlink "$live") != "$dir/"* ]]; then
+        die "$item: $live was not put there by stowah, leaving it alone"
+    fi
+    digest=$(remote_digest "$item")
+    version=$dir/$digest
+    store_version "$item" "$digest"
+    # Kept, or fetched before, without this --trust-root: checked again, as both OSes must take it
+    if [[ -n ${TRUST_ROOT:-} ]]; then
+        local policy roothash
+        roothash=$(sig_root_hash "$version/$name.raw")
+        policy=$(check_policy sysext) || exit 1
+        policy_trusted sysext "$name" "$version/$name.raw" "$policy" "" "$roothash" || {
+            log "$item: the running OS must trust it too, or its every merge fails: roll the trust first (ship the new certificate beside the old one, in one release, before signing with it)"
+            exit 1
+        }
+        policy=$(check_policy sysext "$TRUST_ROOT") || exit 1
+        policy_trusted sysext "$name" "$version/$name.raw" "$policy" "$TRUST_ROOT" "$roothash" || exit 1
+        recheck_kernels "$item" "$TRUST_ROOT" || exit 1
+    fi
+    if [[ $(readlink "$live" || true) == "$version/$name.raw" ]]; then
+        mark_kernel "$item"
+        prune_kernels "$item"
+        log "$item: up to date for kernel $KERNEL"
+        return
+    fi
+    old=$(version_of "$live")
+    if [[ -n $old && $old != "$digest" ]] && ! is_rejected "$dir" "$old"; then link "$old" "$dir/previous"; fi
+    mkdir -p "${live%/*}"
+    link "$version/$name.raw" "$live"
+    sync -f "$live"
+    mark_kernel "$item"
+    prune "$item"
+    prune_kernels "$item"
+    log "$item: ${digest:0:12} is in place for kernel $KERNEL, to merge when it boots"
+}
+
+fetch_item() {
+    [[ $1 == sysext.* && $(get "$1" kernel) == true ]] || die "$1: fetch is for kernel-bound sysexts (kernel = true); sync fetches the rest"
+    if [[ $KERNEL == "$RUNNING" ]]; then
+        sync_extension "$1"
+    else
+        stage_extension "$1"
+    fi
+}
+
+# Check the images kept for other kernels, which systemd-sysext dissects at every merge too, under the policy & the
+# certificates of this machine, or with TRUST those of the OS at TRUST. recheck_kernels ITEM [TRUST]: with TRUST, one
+# refused fails; without, one refused twice is unlinked, as it would stop every merge here, & that is recorded in its
+# versions. One that could not be checked is kept, & fails.
+recheck_kernels() {
+    local item=$1 trust=${2:-} d l k policy rc=0 prc raw
+    [[ $(get "$item" kernel) == true ]] || return 0
+    policy=$(check_policy sysext "${trust:-$ROOT}") || return 1
+    while IFS= read -r d; do
+        k=${d##*/"${item#*.}"-}
+        # with TRUST, the running kernel's is checked too: the next boot dissects it as well
+        if [[ -n $trust ]]; then [[ $k != "$KERNEL" ]] || continue; else [[ $k != "$RUNNING" ]] || continue; fi
+        l=$ROOT/var/lib/extensions/${d##*/}.raw
+        [[ -L $l && $(readlink "$l") == "$d/"* && -f $l ]] || continue
+        raw=$(realpath -e -- "$l") || {
+            log "$item: what is kept for kernel $k cannot be found behind its link: kept as it is"
+            rc=1
+            continue
+        }
+        prc=0
+        policy_check sysext "${item#*.}-$k" "$raw" "$policy" "$trust" "$(sig_root_hash "$raw")" || prc=$?
+        [[ $prc != 0 ]] || continue
+        if [[ $prc != 3 ]]; then
+            log "$item: what is kept for kernel $k could not be checked: kept as it is, & checked again next time"
+            rc=1
+        elif [[ -n $trust ]]; then
+            log "$item: what is kept for kernel $k is refused by $trust: roll the trust first (ship the new certificate beside the old one, in one release)"
+            rc=1
+        else
+            rm -f -- "$l"
+            printf '%s %s\n' "$(date -u +%FT%TZ)" "unlinked: refused under this machine's image policy" >> "$d/unlinked"
+            log "$item: UNLINKED what was kept for kernel $k: this machine's image policy refuses it, & it would stop every merge"
+        fi
+    done < <(kernel_dirs "$item")
+    return "$rc"
+}
+
+# A kernel-bound sysext's versions for each kernel: STATE/sysext/NAME-K, marked as the item's
+kernel_dirs() {
+    local d
+    for d in "$STATE/sysext/${1#*.}-"*/; do
+        d=${d%/}
+        [[ -f $d/item && $(< "$d/item") == "$1" ]] && printf '%s\n' "$d"
+    done
+    return 0
+}
+
+# Keep the running kernel's & the two fetched last of the others, which cover a staged deployment's & a rollback's
+# (bootc does not say which kernels its deployments have): the links & versions of any other kernel go.
+prune_kernels() {
+    local item=$1 keep d l n=0
+    local -A kept=()
+    [[ $(get "$item" kernel) == true ]] || return 0
+    keep=$STATE/sysext/${item#*.}-$RUNNING
+    kept[$keep]=1
+    # the others, fetched last first
+    while IFS= read -r d; do
+        [[ -n $d && $d != "$keep" && $n -lt 2 ]] || continue
+        kept[$d]=1 n=$((n + 1))
+    done < <(kernel_dirs "$item" | while IFS= read -r d; do
+        printf '%s %s\n' "$(stat -c %.9Y "$d/fetched" 2> /dev/null || echo 0)" "$d"
+    done | sort -rn | cut -d' ' -f2-)
+    # versions fetched for a kernel but never put in place, as a check refused them: this item's attempts only, not
+    # the one in hand, & never another item's own versions
+    for d in "$STATE/sysext/${item#*.}-"*/; do
+        d=${d%/}
+        l=$ROOT/var/lib/extensions/${d##*/}.raw
+        [[ -f $d/attempt && $(< "$d/attempt") == "$item" && ! -e $d/item ]] || continue
+        [[ $d != "$keep" && $d != "$STATE/sysext/${item#*.}-$KERNEL" && -z ${SEEN[sysext.${d##*/}]:-} ]] || continue
+        [[ -L $l && $(readlink "$l") == "$d/"* ]] && continue
+        rm -rf -- "$d"
+    done
+    while IFS= read -r d; do
+        [[ -z ${kept[$d]-} ]] || continue
+        l=$ROOT/var/lib/extensions/${d##*/}.raw
+        if [[ -L $l && $(readlink "$l") == "$d/"* ]]; then rm -f "$l"; fi
+        rm -rf "$d"
+        log "$item: removed what was kept for kernel ${d##*/"${item#*.}"-}"
+    done < <(kernel_dirs "$item")
 }
 
 # Keep the live version & the one before. With nothing live, keep everything.
@@ -599,8 +851,9 @@ prune() {
 version_of_previous() { if [[ -L $1/previous ]]; then readlink "$1/previous"; fi; }
 
 rollback_item() {
-    local item=$1 name=${1#*.} dir live trial bad back
+    local item=$1 name dir live trial bad back
     [[ -z $(get "$item" sysupdate) ]] || die "$item: systemd-sysupdate manages it, so stowah cannot roll it back"
+    name=$(ext_name "$item")
     ext_dirs "$item"
     back=$(version_of_previous "$dir") bad=$(version_of "$live")
     [[ -n $back && $back != "$bad" && -s $dir/$back/$name.raw ]] || die "$item: there is no previous version"
@@ -649,6 +902,10 @@ status_item() {
             state=${state:0:12}
             ;;
         brew) state="see: brew bundle check --file=$(get "$item" file)" ;;
+        sysext) if [[ $(get "$item" kernel) == true ]]; then
+            status_kernels "$item"
+            return
+        fi ;;&
         *)
             ext_dirs "$item"
             state=$(version_of "$live")
@@ -660,11 +917,55 @@ status_item() {
     printf '%-32s %s\n' "$item" "${state:-not installed}"
 }
 
+# One line for each kernel a kernel-bound sysext is kept for: the running one's merged, the others' waiting
+status_kernels() {
+    local item=$1 d k state running=no dir live trial
+    while IFS= read -r d; do
+        k=${d##*/"${1#*.}"-}
+        KERNEL=$k
+        ext_dirs "$item"
+        state=$(version_of "$live")
+        state=${state:0:12}
+        if [[ $k == "$RUNNING" ]]; then
+            running=yes
+            [[ -z $state ]] || is_merged "$item" || state="$state, NOT MERGED"
+        else
+            [[ -z $state ]] || state="$state, waits for that kernel"
+        fi
+        [[ -n $state || ! -f $d/unlinked ]] || state="UNLINKED: this machine's image policy refuses it"
+        printf '%-32s %s\n' "$item ($k)" "${state:-not installed}"
+    done < <(kernel_dirs "$item")
+    [[ $running == yes ]] || printf '%-32s %s\n' "$item ($RUNNING)" "not installed"
+}
+
+# What --trust-root trusts must be the other OS's, as only root could have put it there
+trust_root_ok() {
+    local t=$1 owner=${STOWAH_TRUST_OWNER:-0} p st v c # STOWAH_TRUST_OWNER: for tests, run as a user
+    # its own: a link that leads out of it would trust this machine's, or anything
+    if [[ -e $t/usr/lib/verity.d || -L $t/usr/lib/verity.d ]]; then
+        v=$(realpath -e -- "$t/usr/lib/verity.d") && [[ $v == "$t"/* ]] || die "--trust-root: $t/usr/lib/verity.d leads out of $t"
+        [[ -z $(find "$v" -mindepth 1 -type l -print -quit) ]] || die "--trust-root: $v holds links, which could lead out of $t"
+    fi
+    for p in "$t" "$t/usr/lib/verity.d" "$t/etc/systemd"; do
+        [[ -e $p ]] || continue
+        st=$(stat -L -c '%u %a' -- "$p")
+        if [[ ${st% *} != "$owner" ]] || (((8#${st#* }) & 8#022)); then
+            die "--trust-root: $p must be root's, & writable by root alone"
+        fi
+    done
+    # Its /etc is the new OS's as shipped, without this machine's own settings
+    for c in "$ROOT"/etc/systemd/sysext.conf{,.d/*.conf}; do
+        if [[ -f $c ]] && grep -qE '^[[:space:]]*ImagePolicy[[:space:]]*=' "$c"; then
+            die "--trust-root: this machine sets its image policy in ${c#"$ROOT"}, which $t/etc, as the new OS ships it, has not: set it in the OS image, in /usr/lib/systemd/sysext.conf.d"
+        fi
+    done
+}
+
 main() {
-    local command=${1:-} config="" opt item rc failed=0 stopped="" wanted
+    local command=${1:-} config="" kernel="" kernel_set=no trust="" item rc failed=0 stopped="" wanted
     [[ $# == 0 ]] || shift
     case $command in
-        sync | embed | status | check | rollback) ;;
+        sync | fetch | embed | status | check | rollback) ;;
         version | --version)
             echo "$VERSION"
             return
@@ -678,14 +979,46 @@ main() {
             exit 2
             ;;
     esac
-    while getopts c: opt; do
-        [[ $opt == c ]] || {
-            usage >&2
-            exit 2
-        }
-        config=$OPTARG
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -c | --kernel | --trust-root)
+                [[ $# -ge 2 ]] || {
+                    usage >&2
+                    exit 2
+                }
+                case $1 in
+                    -c) config=$2 ;;
+                    --kernel) kernel=$2 kernel_set=yes ;;
+                    *) trust=$2 ;;
+                esac
+                shift 2
+                ;;
+            -c?*) config=${1#-c} && shift ;;
+            --kernel=*) kernel=${1#*=} kernel_set=yes && shift ;;
+            --trust-root=*) trust=${1#*=} && shift ;;
+            --) shift && break ;;
+            -*)
+                usage >&2
+                exit 2
+                ;;
+            *) break ;;
+        esac
     done
-    shift $((OPTIND - 1))
+    [[ $kernel_set == no || $command == fetch ]] || die "--kernel is for fetch"
+    [[ $kernel_set == no || -n $kernel ]] || die "--kernel needs a kernel's version"
+    [[ -z $trust || $command == fetch ]] || die "--trust-root is for fetch"
+    RUNNING=$(uname -r)
+    KERNEL=${kernel:-$RUNNING}
+    # Checked where a kernel-bound sysext needs it, so that a kernel that cannot be one (Debian's has a '+') stops
+    # nothing else
+    [[ $command != fetch ]] || kernel_ok fetch
+    [[ $KERNEL == "$RUNNING" ]] || KERNEL_NOTE=" (is there an image for kernel $KERNEL?)"
+    if [[ -n $trust ]]; then
+        [[ $trust == /* && -d $trust ]] || die "--trust-root must be the full path of a directory: '$trust'"
+        [[ $KERNEL != "$RUNNING" ]] || die "--trust-root is for another kernel's: the running one's is checked against this machine"
+        TRUST_ROOT=$(realpath -- "$trust")
+        trust_root_ok "$TRUST_ROOT"
+    fi
     wanted=("$@")
     if [[ -z $config ]]; then
         config=$ROOT/etc/stowah.toml
@@ -695,6 +1028,11 @@ main() {
     for item in "${wanted[@]}"; do [[ -n ${SEEN[$item]:-} ]] || die "$item is not in $config"; done
     NAMED=yes
     [[ ${#wanted[@]} -gt 0 ]] || { NAMED=no wanted=("${ITEMS[@]}"); }
+    if [[ $command == fetch && $NAMED == no ]]; then
+        wanted=()
+        for item in "${ITEMS[@]}"; do [[ $(get "$item" kernel) != true ]] || wanted+=("$item"); done
+        [[ ${#wanted[@]} -gt 0 ]] || die "nothing in $config has kernel = true"
+    fi
 
     case $command in
         check)
@@ -705,10 +1043,15 @@ main() {
             [[ ${#wanted[@]} == 1 && ${wanted[0]} == @(sysext|confext).* ]] || die "rollback takes one sysext.NAME or confext.NAME"
             ;;
     esac
-    if [[ $command == sync || $command == rollback ]]; then
+    if [[ $command == sync || $command == fetch || $command == rollback ]]; then
         mkdir -p "$STATE"
         exec 9> "$STATE/lock"
-        flock -n 9 || die "another stowah is running"
+        # fetch is run by hand, or by an update before it reboots: it waits its turn
+        if [[ $command == fetch ]]; then
+            flock -w 300 9 || die "another stowah is running (waited 5 minutes)"
+        else
+            flock -n 9 || die "another stowah is running"
+        fi
         rm -rf "$STATE"/fetch.*
     fi
     # One bad item must not stop the rest. A plain subshell, not `f || ...`, which
