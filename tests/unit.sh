@@ -313,6 +313,7 @@ for err in '<27>Failed to set up loopback device for x: No such device or addres
     ok "not a refusal ($err): kept" "1 t_1.raw t_2.raw" "$(REFUSE='*t_2.raw' REFUSE_MSG=$err NEW=t_2.raw POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 done
 ok "a check that hangs is stopped: kept" "1 t_1.raw t_2.raw" "$(HANG=1 STOWAH_DISSECT_TIMEOUT=1 REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+ok "a check that hangs says it timed out" "1" "$(grep -c 'systemd-dissect timed out after 1s (it may be waiting for a passphrase' "$tmp/out")"
 ok "a refusal's words with another exit code: kept" "1 t_1.raw t_2.raw" "$(REFUSE='*t_2.raw' REFUSE_RC=2 POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 rm -f "$tmp/flake"
 ok "a refusal that does not come again: kept" "0 t_1.raw t_2.raw" "$(FLAKY=$tmp/flake POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"

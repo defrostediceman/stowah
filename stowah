@@ -280,11 +280,12 @@ policy_trusted() (
             mount -t tmpfs -o ro,mode=0755 none "$d" || exit 2
         done
         # each line says its level; nothing to answer a password prompt, & a bound on how long it may take
-        SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console-prefixed timeout "$5" \
+        SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console-prefixed timeout -k 10 "$5" \
             systemd-dissect ${2:+--image-policy="$2"} --mount --read-only "$3" "$4" < /dev/null || {
             r=$?
             # 1 is what it exits with for an image it will not mount; anything else, a timeout too, is its own trouble
             [[ $r == 1 ]] && exit 4
+            [[ $r == 124 ]] && exit 5
             exit 2
         }
         # the namespace takes the mount down with it
@@ -292,7 +293,10 @@ policy_trusted() (
         - "$ROOT" "$policy" "$raw" "$probe" "$DISSECT_TIMEOUT" 2>&1 > /dev/null) || rc=$?
     # A refusal is only what systemd says, as an error, is one; anything else (no loop device, no memory, udev) is not
     # the image's doing. Its debug lines say much on the way that it then gets past, so only errors count.
-    if [[ $rc == 4 ]]; then
+    if [[ $rc == 5 ]]; then
+        log "$kind.$name: systemd-dissect timed out after ${DISSECT_TIMEOUT}s (it may be waiting for a passphrase: a signature the kernel rejected?)"
+        rc=2
+    elif [[ $rc == 4 ]]; then
         rc=2
         errors=$(awk 'match($0, /^<[0-9]+>/) && substr($0, 2, RLENGTH - 2) % 8 <= 3' <<< "$out")
         grep -qE '^<[0-9]+>(.*: Image does not match image policy\.|Image lacks recognized signature\.|Unlocking of Verity/LUKS volumes not permitted by policy\.)$' <<< "$errors" && rc=3
