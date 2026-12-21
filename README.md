@@ -35,6 +35,8 @@ stowah status
 stowah rollback confext.myhost  # the previous version, until a newer one is published
 stowah check                    # check the config & change nothing
 stowah embed                    # while building an OS image: include the listed containers
+stowah fetch --kernel K         # put kernel-bound sysexts in place for kernel K, to merge when it boots
+                                # (--trust-root DIR: checked as the OS at DIR, such as a staged one, would)
 ```
 
 `stowah.timer` runs `stowah sync` daily. One item failing does not stop the others, and the run then exits 1.
@@ -61,6 +63,7 @@ strings without escapes, `true` and `false`. Anything else is an error, and so i
 | `key` | confext, sysext | Full path of the sigstore public key that signed the image. Required with `image` |
 | `check` | confext, sysext | A shell command that must succeed after the merge |
 | `sysupdate` | sysext | Instead of `image` and `key`: a systemd-sysupdate component that installs an extension of this name |
+| `kernel` | sysext | `true`: one image for each kernel, such as kernel modules. See [Kernel-bound sysexts](#kernel-bound-sysexts) |
 | `file` | brew | Full path of the Brewfile |
 | `upgrade` | brew | `true` also upgrades every other installed package |
 
@@ -115,6 +118,51 @@ one is there. A refused image, or link to one, that is not the component's is le
 policy nothing is checked, as before. Let stowah alone run its components: `systemd-sysupdate.timer` updating them
 too would put an image in place that nothing checks. Stowah makes sure the extension is merged and runs `check`: it does
 not look at labels, go back or roll back.
+
+### Kernel-bound sysexts
+
+A sysext of kernel modules fits one kernel. With `kernel = true`, the tag of `image` (and only the tag) holds
+`{kernel}`, which stowah replaces with a kernel's version (`uname -r`), and the extension is `NAME-K` for kernel `K`:
+the image holds `usr/lib/extension-release.d/extension-release.NAME-K` saying `SYSEXT_LEVEL=K` (and the host's `ID`, not
+`_any`, which systemd takes as fitting every level), and is linked as `/var/lib/extensions/NAME-K.raw`, with versions
+of its own in `/var/lib/stowah/sysext/NAME-K`. So no other sysext may be named `NAME-` anything. `K` must be what a tag
+and a `SYSEXT_LEVEL` can hold, 0-9, a-z, `.`, `_` and `-`: on a kernel such as Debian's `6.12.48+deb13-amd64` the
+kernel-bound items fail and the rest work. The OS image's `os-release` must say `SYSEXT_LEVEL=` its kernel's version,
+so that systemd merges only the running kernel's image and leaves the others out, as not for this host.
+
+```toml
+[sysext.nvidia]
+image = "ghcr.io/me/nvidia:{kernel}"
+key = "/usr/share/pki/me.pub"
+kernel = true
+```
+
+`stowah sync` and the timer act on the running kernel's, as on any sysext: merged, checked and rolled back. Before
+rebooting into a new kernel, `stowah fetch --kernel K` downloads its image, checks its signature, the image policy and
+its `SYSEXT_LEVEL`, and links it, but merges nothing and runs no `check`, so the new kernel boots with its modules. It
+fails if there is no image for `K` or a check fails, does nothing if the link is already current, and waits up to 5
+minutes for a run in progress; for the running kernel it is `sync`. With no item named it does every kernel-bound one.
+
+systemd-sysext dissects every image linked in `/var/lib/extensions` under the machine's image policy and
+`/usr/lib/verity.d`, whatever its level, before it leaves those for other kernels out, and one it refuses stops the
+whole merge. So an image is linked only if this machine takes it, and with `--trust-root DIR`, such as the staged
+deployment's root mounted read-only, only if the OS at `DIR` takes it too: its policy from `DIR`'s `sysext.conf`, and,
+in a mount namespace of its own, `DIR/usr/lib/verity.d` (or none, if it has none) in place of `/usr/lib/verity.d`. The
+images kept for the running and other kernels are checked against `DIR` as well, as its boot dissects them too.
+Otherwise `fetch` fails, so the update can be held, and says to roll the trust first. `DIR`, its `usr/lib/verity.d`
+and `etc/systemd` must be root's and writable by root alone, the certificates must be its own (no links leading out),
+and this machine's image policy must be set in the OS image (`/usr/lib/systemd/sysext.conf.d`), not in `/etc`, as
+`DIR/etc` is the new OS's as shipped. Every `sync` checks the images kept for other kernels again under this
+machine's policy and unlinks one it refuses, which `status` then shows. The mounts are pinned to the root hash the
+image's signature signs.
+
+Rotating the key that signs extensions: first ship an OS release that trusts both the old and the new certificate,
+then sign with the new key, then drop the old certificate in a later release. A machine never trusts only the new one
+while it still has images signed with the old.
+
+stowah keeps the running kernel's and the two fetched last of the others, which cover a staged deployment and a
+rollback (bootc does not say which kernel each has), and removes the links and versions of any other. `stowah status`
+shows a line for each kernel.
 
 ### Keeping /etc writable
 
