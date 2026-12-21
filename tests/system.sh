@@ -40,10 +40,31 @@ publish() {
     echo ID=_any > "$t/$rel/extension-release.${6:-$name}"
     rm -f "$name.raw"
     mksquashfs "$t" "$name.raw" -quiet -no-progress -all-root "${label[@]}" > /dev/null || exit 1
+    push "$name" "$key"
+}
+# push NAME KEY|none: NAME.raw as a single-file artifact, signed by KEY
+push() {
+    local name=$1 key=$2
     podman artifact rm "$reg/$name:main" > /dev/null 2>&1
     podman artifact add "$reg/$name:main" "$name.raw" > /dev/null && podman artifact push -q "$reg/$name:main" > /dev/null || exit 1
     [[ $key == none ]] || skopeo --insecure-policy --registries.d rd copy -q --sign-by-sigstore-private-key "$key.private" \
         --sign-passphrase-file pw "docker://$reg/$name:main" "docker://$reg/$name:main" || exit 1
+}
+# publish_signed NAME TEXT CERT: a confext as a disk image whose dm-verity root hash is signed for CERT
+publish_signed() {
+    local name=$1 t d
+    t=$(mktemp -d -p "$work") d=$(mktemp -d -p "$work")
+    mkdir -p "$t/etc/extension-release.d"
+    echo "$2" > "$t/etc/$name.txt"
+    echo ID=_any > "$t/etc/extension-release.d/extension-release.$name"
+    printf '%s\n' "[Partition]" "Type=root" "Format=erofs" "CopyFiles=/etc/" "Verity=data" "VerityMatchKey=root" "Minimize=best" > "$d/10.conf"
+    printf '%s\n' "[Partition]" "Type=root-verity" "Verity=hash" "VerityMatchKey=root" "Minimize=best" > "$d/20.conf"
+    printf '%s\n' "[Partition]" "Type=root-verity-sig" "Verity=signature" "VerityMatchKey=root" > "$d/30.conf"
+    rm -f "$name.raw"
+    SYSTEMD_REPART_MKFS_OPTIONS_EROFS="--file-contexts=/etc/selinux/targeted/contexts/files/file_contexts" systemd-repart \
+        --empty=create --size=auto --dry-run=no --offline=yes --root="$t" --definitions="$d" \
+        --private-key="$3.key" --certificate="$3.crt" "$name.raw" > /dev/null 2>&1 || exit 1
+    push "$name" good
 }
 item() { printf '[%s.%s]\nimage = "%s/%s:main"\nkey = "/var/lib/keys/good.pub"\n' "$1" "$2" $reg "$2"; }
 # Every process of a session, as systemd does to a service: `timeout` has a group of its own.
@@ -166,6 +187,23 @@ v=$(dirname "$(readlink $confext)")
 : > "$v/net.raw"
 ok "an empty file is fetched again" "0 yes" "$(run sync confext.net) $([[ -s $v/net.raw ]] && echo yes)"
 ok "still leaves nothing behind" 0 "$(find /var/lib/stowah /run/confexts /run/extensions \( -name 'fetch.*' -o -name 'mnt.*' -o -name '*new' -o -name '*.raw' -path '/run/*' \) | wc -l)"
+
+# --- the machine merges only images signed for a certificate it trusts ---
+for k in trusted other; do
+    openssl req -quiet -new -x509 -newkey rsa:2048 -nodes -keyout $k.key -out $k.crt -days 1 -subj "/CN=$k" 2> /dev/null
+done
+mkdir -p /etc/verity.d && cp trusted.crt /etc/verity.d/
+printf '[ConfExt]\nImagePolicy=root=signed+absent\n' > /etc/systemd/confext.conf.d/70-signed.conf
+rm -f $confext
+item confext sig > /etc/stowah.toml
+sig() { cat /etc/sig.txt 2> /dev/null || echo none; }
+publish_signed sig one trusted
+ok "an image signed for a trusted certificate merges" "0 one" "$(run sync) $(sig)"
+publish_signed sig evil other
+ok "one signed for another is refused before it is tried" "1 one" "$(run sync) $(sig)"
+ok "by the image policy" 1 "$(grep -c 'under the image policy of this machine' out)"
+ok "& the good one stays merged" 0 "$(stowah status confext.sig | grep -c 'NOT MERGED')"
+rm /etc/systemd/confext.conf.d/70-signed.conf /etc/verity.d/trusted.crt
 
 systemd-confext unmerge > /dev/null 2>&1
 systemd-sysext unmerge > /dev/null 2>&1

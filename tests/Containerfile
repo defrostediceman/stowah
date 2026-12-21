@@ -3,5 +3,6 @@ FROM docker.io/koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f
 FROM docker.io/mvdan/shfmt:v3.12.0@sha256:307d265ffd25ce832899ae17c93ed5062fc3375c514bba8f52cbf52792735c4d AS shfmt
 FROM docker.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 AS registry
 FROM registry.fedoraproject.org/fedora:45@sha256:fb43adac0dba253d719715aa2fe34f7067c2cc90e6d259066f48a50849f28d6f AS system
-RUN dnf -q install -y systemd systemd-container skopeo jq podman squashfs-tools util-linux && dnf clean all
+RUN dnf -q install -y systemd systemd-container systemd-repart cryptsetup-libs erofs-utils openssl \
+    selinux-policy-targeted skopeo jq podman squashfs-tools util-linux && dnf clean all
 CMD ["/sbin/init"]

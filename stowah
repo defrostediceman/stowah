@@ -219,14 +219,25 @@ run_check() {
     }
 }
 
-# Refuse an image that would merge wrongly, before it is live.
+# The ImagePolicy= this machine's systemd-sysext or systemd-confext merges by, if it sets one
+host_policy() {
+    local section=SysExt
+    [[ $1 == sysext ]] || section=ConfExt
+    systemd-analyze cat-config ${ROOT:+--root="$ROOT"} "systemd/$1.conf" 2> /dev/null |
+        awk -v s="[$section]" '/^\[/ { in_s = ($0 == s) } in_s && /^ImagePolicy=/ { p = substr($0, 13) } END { print p }' || true
+}
+
+# Refuse an image that would merge wrongly, before it is live: one the machine's image policy refuses, as a
+# wrongly signed one, would stop every image of its kind from merging.
 inspect_extension() (
     kind=$1 name=$2 raw=$3
     release=etc/extension-release.d
     [[ $kind == sysext ]] && release=usr/lib/extension-release.d
+    policy=$(host_policy "$kind")
     mnt=$(mktemp -d "$STATE/mnt.XXXXXX") || die "$kind.$name: cannot make a mount point"
     trap 'mountpoint -q "$mnt" && systemd-dissect --umount "$mnt"; rmdir "$mnt"' EXIT
-    systemd-dissect --mount --read-only "$raw" "$mnt" >&2 || die "$kind.$name: not a disk image systemd can mount"
+    systemd-dissect ${policy:+--image-policy="$policy"} --mount --read-only "$raw" "$mnt" >&2 ||
+        die "$kind.$name: not a disk image systemd can mount${policy:+ under the image policy of this machine, $policy (is it signed for a certificate the machine trusts?)}"
     [[ -f $mnt/$release/extension-release.$name ]] || die "$kind.$name: the image has no $release/extension-release.$name"
     # Files without a label are unreadable to confined programs: a confext like that
     # breaks every login.
@@ -293,10 +304,27 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
 # The check may also load the settings into what is running, so load the old ones again.
 reload_old() { if is_merged "$1"; then run_check "$1" || true; fi; }
 
+# The images in the directory systemd-sysupdate installs an item's kind to
+installed() {
+    local in=extensions
+    [[ $1 == sysext ]] || in=confexts
+    { find "$ROOT/var/lib/$in" -maxdepth 2 -type f -name '*.raw' 2> /dev/null || true; } | LC_ALL=C sort
+}
+
 sync_sysupdate() {
-    local item=$1 component=$2 rc=0
+    local item=$1 component=$2 kind=${1%%.*} rc=0 before new
+    before=$(installed "$kind")
     # Refresh even if the update failed: what is installed should still be merged.
     "${STOWAH_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate}" --component="$component" update >&2 || rc=1
+    # what it installed is not tried before it is live: refuse an image the merge would, which would stop them all
+    while IFS= read -r new; do
+        [[ -n $new ]] || continue
+        inspect_extension "$kind" "${item#*.}" "$new" || {
+            log "$item: removed ${new#"$ROOT"}, which systemd-sysupdate installed"
+            rm -f "$new"
+            rc=1
+        }
+    done < <(LC_ALL=C comm -13 <(echo "$before") <(installed "$kind"))
     refresh "$item" || rc=1
     [[ $rc == 0 ]] || die "$item: systemd-sysupdate, the merge or its check failed"
     log "$item: up to date"

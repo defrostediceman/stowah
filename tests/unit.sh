@@ -176,6 +176,22 @@ echo 'check = "sleep 5 & echo $! > $STOWAH_ROOT/pid"' >> "$tmp/root/etc/stowah.t
 ok "what a check leaves running does not block the next run" "0 0" "$(run sync) $(run sync)"
 kill "$(< "$tmp/root/pid")"
 ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
+# what systemd-sysupdate installs is checked as the merge would, under the machine's image policy
+fake sysupdate '[[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }'
+fake systemd-analyze '[[ -z ${POLICY:-} ]] || printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"'
+fake systemd-dissect 'm=${*: -1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; exit "${DISSECT_RC:-0}"'
+fake mountpoint '[[ ${*: -1} == */mnt.* && -e ${*: -1}/usr ]]'
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+ok "a new image the policy takes merges" "0 1 1" "$(NEW=t_2.raw POLICY=root=signed+absent run sync) $(did 'systemd-dissect --image-policy=root=signed+absent --mount') $(did 'systemd-sysext refresh')"
+: > "$LOG"
+ok "one it refuses is removed, & what was there merges" "1 no 1" "$(NEW=t_3.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_3.raw ]] && echo yes || echo no) $(did 'systemd-sysext refresh')"
+: > "$LOG"
+ok "with no policy set, none is given" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect --image-policy')"
+ok "nothing new, nothing checked" "0 0" "$(
+    : > "$LOG"
+    run sync
+) $(did 'systemd-dissect')"
 
 echo "unit: $pass passed, $fail failed"
 [[ $fail == 0 ]]
