@@ -177,21 +177,35 @@ ok "what a check leaves running does not block the next run" "0 0" "$(run sync) 
 kill "$(< "$tmp/root/pid")"
 ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
 # what systemd-sysupdate installs is checked as the merge would, under the machine's image policy
-fake sysupdate '[[ -z ${VACUUM:-} ]] || rm -f "$STOWAH_ROOT/var/lib/extensions/$VACUUM" "$STOWAH_ROOT/var/lib/extensions.d/$VACUUM"
+# list: the component's files are COMP (default t_) then VERSION.raw, in extensions or extensions.d
+fake sysupdate 'd=$STOWAH_ROOT/var/lib p=${COMP:-t_}
+if [[ " $* " == *" list "* || $* == *" list" ]]; then
+    [[ -z ${LIST_RC:-} ]] || exit "$LIST_RC"
+    v=${*: -1} files=()
+    for f in "$d"/extensions/"$p"*.raw "$d"/extensions.d/"$p"*.raw; do [[ -f $f && ! -L $f ]] && files+=("$f"); done
+    if [[ $v == list ]]; then
+        printf "{\"all\":["; sep=; for f in "${files[@]}"; do x=${f##*/"$p"}; printf "%s\"%s\"" "$sep" "${x%.raw}"; sep=,; done; echo "]}"
+    else
+        for f in "${files[@]}"; do [[ ${f##*/} != "$p$v.raw" ]] || echo "{\"version\":\"$v\",\"installed\":true,\"contents\":[{\"path\":\"$f\"}]}"; done
+    fi
+    exit 0
+fi
+[[ -z ${VACUUM:-} ]] || rm -f "$STOWAH_ROOT/var/lib/extensions/$VACUUM" "$STOWAH_ROOT/var/lib/extensions.d/$VACUUM"
 [[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }
 [[ -z ${LINKV:-} ]] || { d=$STOWAH_ROOT/var/lib; mkdir -p "$d/extensions.d" "$d/extensions" && : > "$d/extensions.d/t_$LINKV.raw" && ln -sfn "../extensions.d/t_$LINKV.raw" "$d/extensions/t.raw"; }'
 fake systemd-analyze '[[ $1 == cat-config ]] || exit 0; if [[ -n ${CONF:-} ]]; then printf "%b" "$CONF"; elif [[ -n ${POLICY:-} ]]; then printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"; fi'
-fake systemd-dissect 'm=${*: -1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; exit "${DISSECT_RC:-0}"'
+fake systemd-dissect 'm=${*: -1} raw=${*: -2:1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; [[ -z ${REFUSE:-} || $1 == --umount || $raw != $REFUSE ]] || exit 1
+exit "${DISSECT_RC:-0}"'
 fake unshare 'shift 3; exec "$@"'
 fake mountpoint '[[ ${*: -1} == */mnt.* && -e ${*: -1}/usr ]]'
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 ok "a new image the policy takes merges" "0 1 1" "$(NEW=t_2.raw POLICY=root=signed+absent run sync) $(did 'systemd-dissect --image-policy=root=signed+absent --mount') $(did 'systemd-sysext refresh')"
 : > "$LOG"
-ok "one it refuses is removed, as an older one remains, & what was there merges" "1 no 1" "$(NEW=t_3.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_3.raw ]] && echo yes || echo no) $(did 'systemd-sysext refresh')"
+ok "one it refuses is removed, as an older one remains, & what was there merges" "1 no 1" "$(NEW=t_3.raw REFUSE='*t_3.raw' POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_3.raw ]] && echo yes || echo no) $(did 'systemd-sysext refresh')"
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
-ok "the only one is kept, & said loudly" "1 yes 1" "$(NEW=t_1.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_1.raw ]] && echo yes) $(grep -c 'STAYS, as nothing older is there' "$tmp/out")"
+ok "the only one is kept, & said loudly" "1 yes 1" "$(NEW=t_1.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_1.raw ]] && echo yes) $(grep -c 'STAYS, as nothing older passes' "$tmp/out")"
 : > "$LOG"
 ok "with no policy set, nothing is checked, as before" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect')"
 ok "nothing new, nothing checked" "0 0" "$(
@@ -214,7 +228,7 @@ fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 ln=$tmp/root/var/lib/extensions/t.raw
 ok "a linked image the policy takes merges" "0 t_1.raw 1" "$(LINKV=1 POLICY=root=signed+absent run sync) $(basename "$(readlink "$ln")") $(did "systemd-dissect --image-policy=root=signed+absent --mount --read-only $tmp/root/var/lib/extensions.d/t_1.raw")"
-ok "one it refuses: the link goes back & the new image goes" "1 t_1.raw no" "$(LINKV=2 DISSECT_RC=1 POLICY=root=signed+absent run sync) $(basename "$(readlink "$ln")") $([[ -e $tmp/root/var/lib/extensions.d/t_2.raw ]] && echo yes || echo no)"
+ok "one it refuses: the link goes back & the new image goes" "1 t_1.raw no" "$(LINKV=2 REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(basename "$(readlink "$ln")") $([[ -e $tmp/root/var/lib/extensions.d/t_2.raw ]] && echo yes || echo no)"
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 ok "with nothing before: the link goes, the image stays" "1 no yes" "$(LINKV=1 DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -L $ln ]] && echo yes || echo no) $([[ -e $tmp/root/var/lib/extensions.d/t_1.raw ]] && echo yes)"
@@ -223,7 +237,7 @@ ext=$tmp/root/var/lib/extensions
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 LINKV=1 POLICY=root=signed+absent run sync > /dev/null
-ok "a refused link goes back as it was written" "1 ../extensions.d/t_1.raw" "$(LINKV=2 DISSECT_RC=1 POLICY=root=signed+absent run sync) $(readlink "$ext/t.raw")"
+ok "a refused link goes back as it was written" "1 ../extensions.d/t_1.raw" "$(LINKV=2 REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(readlink "$ext/t.raw")"
 # what the link pointed at was vacuumed during the update: no link to nothing
 ok "with the old image vacuumed, the link goes rather than dangle" "1 no" "$(VACUUM=t_1.raw LINKV=3 DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -L $ext/t.raw ]] && echo yes || echo no)"
 # a file: the old instance vacuumed during the update leaves nothing older
@@ -236,8 +250,38 @@ fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 mkdir -p "$ext" && : > "$ext/tailscale.raw"
 ok "tailscale.raw is not an older t: t_1.raw stays" "1 t_1.raw tailscale.raw" "$(NEW=t_1.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+ok "another extension's new image is checked too, & left alone if refused" "1 yes 1" "$(NEW=tailscale_2.raw REFUSE='*tailscale_2.raw' POLICY=root=signed+absent run sync) $([[ -e $ext/tailscale_2.raw ]] && echo yes) $(grep -c 'does not list it as component t' "$tmp/out")"
+# what is the component's comes from systemd-sysupdate, not from the item's name
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" && : > "$ext/devtools_1.raw"
+ok "a component whose images are named otherwise: the refused one is checked & removed" "1 devtools_1.raw" "$(COMP=devtools_ NEW=devtools_2.raw REFUSE='*devtools_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" && : > "$ext/t-extra.raw"
+ok "t-extra.raw is not an older t: t_1.raw stays" "1 t-extra.raw t_1.raw 1" "$(NEW=t_1.raw REFUSE='*t_1.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c STAYS "$tmp/out")"
+ok "an older image the policy refuses too is not one to go back to" "1 t-extra.raw t_1.raw t_2.raw 1" "$(NEW=t_2.raw REFUSE='*t_[12].raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c STAYS "$tmp/out")"
 : > "$LOG"
-ok "another extension's new image is not this one's to check" "0 0" "$(NEW=tailscale_2.raw POLICY=root=signed+absent run sync) $(did 'systemd-dissect')"
+ok "systemd-sysupdate cannot list the component: nothing is updated" "1 0 1" "$(LIST_RC=1 POLICY=root=signed+absent run sync) $(did 'sysupdate --component=t update') $(grep -c 'cannot tell from systemd-sysupdate' "$tmp/out")"
+ok "with no policy, it is not asked, as before" 0 "$(LIST_RC=1 run sync)"
+# a verity.d that is a link elsewhere is hidden too; one that is /usr/lib/verity.d is not
+fake mount :
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$tmp/root/usr/lib/verity.d" "$tmp/root/srv/certs" "$tmp/root/run"
+ln -s ../srv/certs "$tmp/root/etc/verity.d"
+ln -s ../usr/lib/verity.d "$tmp/root/run/verity.d"
+ok "a linked /etc/verity.d is hidden, a /run/verity.d that is /usr/lib/verity.d is not" "0 1 0" "$(NEW=t_1.raw POLICY=root=signed+absent run sync) $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/etc/verity.d") $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/run/verity.d")"
+# a policy file that cannot be read stops it, rather than reading as no policy
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+install -D -m 0000 /dev/null "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
+if [[ -r $tmp/root/etc/systemd/sysext.conf.d/x.conf ]]; then
+    ok "skipped as root: an unreadable policy file" 1 1
+else
+    ok "an unreadable policy file stops it" "1 1" "$(run sync) $(grep -c 'cannot read /etc/systemd/sysext.conf.d/x.conf' "$tmp/out")"
+    ok "& without systemd-analyze" "1 1" "$(STOWAH_ANALYZE=/nonexistent run sync) $(grep -c 'cannot read /etc/systemd/sysext.conf.d/x.conf' "$tmp/out")"
+fi
 # the fetch path fails closed too, with no systemd-analyze to read the policy
 fake skopeo 'if [[ $1 == inspect ]]; then echo manifest; exit; fi
 for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && : > "$d/ab"; }; done'

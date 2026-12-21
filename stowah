@@ -221,22 +221,34 @@ run_check() {
 
 # The ImagePolicy= this machine's systemd-sysext or systemd-confext merges by, if it sets one
 host_policy() {
-    local section=SysExt analyze=${STOWAH_ANALYZE:-systemd-analyze} c
+    local section=SysExt analyze=${STOWAH_ANALYZE:-systemd-analyze} c out
     [[ $1 == sysext ]] || section=ConfExt
+    # A file that cannot be read may hold the policy: reading it as none would let anything through.
+    for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
+        [[ ! -e $c || (-f $c && -r $c) ]] || die "cannot read ${c#"$ROOT"}, which may set the image policy"
+    done
     if ! command -v "$analyze" > /dev/null; then
         for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
-            if [[ -f $c ]] && grep -qE '^[[:space:]]*ImagePolicy[[:space:]]*=' "$c"; then
+            [[ -f $c ]] || continue
+            if grep -qE '^[[:space:]]*ImagePolicy[[:space:]]*=' "$c"; then
                 die "systemd-analyze is missing, so the image policy in ${c#"$ROOT"} cannot be read"
+            elif [[ $? != 1 ]]; then
+                die "cannot read ${c#"$ROOT"}, which may set the image policy"
             fi
         done
         return 0
     fi
-    "$analyze" cat-config ${ROOT:+--root="$ROOT"} "systemd/$1.conf" 2> /dev/null |
-        awk -v s="$section" '
-            { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
-            /^\[/ { h = $0; gsub(/[ \t]/, "", h); in_s = (h == "[" s "]"); next }
-            in_s && /^ImagePolicy[ \t]*=/ { v = $0; sub(/^ImagePolicy[ \t]*=[ \t]*/, "", v); p = v }
-            END { print p }' || true
+    out=$("$analyze" cat-config ${ROOT:+--root="$ROOT"} "systemd/$1.conf" 2> /dev/null) || {
+        for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
+            [[ ! -e $c ]] || die "systemd-analyze cannot read the configuration of systemd-$1, which may set the image policy"
+        done
+        return 0
+    }
+    awk -v s="$section" '
+        { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+        /^\[/ { h = $0; gsub(/[ \t]/, "", h); in_s = (h == "[" s "]"); next }
+        in_s && /^ImagePolicy[ \t]*=/ { v = $0; sub(/^ImagePolicy[ \t]*=[ \t]*/, "", v); p = v }
+        END { print p }' <<< "$out"
 }
 
 # The policy to check KIND by: the machine's, or else systemd's own default for KIND, where it names one
@@ -258,7 +270,7 @@ policy_trusted() (
     unshare --mount --propagation private bash -c '
         usr=$(realpath -m "$1/usr/lib/verity.d")
         for d in "$1"/etc/verity.d "$1"/run/verity.d "$1"/usr/local/lib/verity.d; do
-            [[ -d $d && ! -L $d && $(realpath -m "$d") != "$usr" ]] || continue
+            [[ -d $d && $(realpath -m "$d") != "$usr" ]] || continue
             mount -t tmpfs -o ro,mode=0755 none "$d" || exit 1
         done
         systemd-dissect ${2:+--image-policy="$2"} --mount --read-only "$3" "$4" && systemd-dissect --umount "$4"' \
@@ -344,56 +356,82 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
 # The check may also load the settings into what is running, so load the old ones again.
 reload_old() { if is_merged "$1"; then run_check "$1" || true; fi; }
 
-# Whether FILE is one of item NAME's: NAME.raw, or NAME then _, . or - (as NAME_VERSION.raw)
-ours() {
-    local b=${1##*/}
-    [[ $b == "$2.raw" || $b == "$2"[_.-]* ]]
+# The files systemd-sysupdate has installed for COMPONENT, one a line, as it lists them: an image it cannot tell
+# is never trusted to be the component's.
+component_files() {
+    local c=$1 sysupdate=${STOWAH_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate} all v versions
+    if ! all=$("$sysupdate" --component="$c" --offline --json=short list 2> /dev/null) ||
+        ! versions=$(jq -r 'if (.all | type) == "array" then .all[] else error("no versions") end' <<< "$all"); then
+        die "cannot tell from systemd-sysupdate which files component $c installed"
+    fi
+    while IFS= read -r v; do
+        [[ -n $v ]] || continue
+        "$sysupdate" --component="$c" --offline --json=short list "$v" 2> /dev/null |
+            jq -r 'select(.installed == true) | .contents[] | .path | select(startswith("/"))' ||
+            die "cannot tell from systemd-sysupdate which files version $v of component $c holds"
+    done <<< "$versions"
 }
 
 # What systemd-sysupdate installed is not tried before it is live. On a machine with an image policy, an image the
 # policy refuses would stop every image of its kind from merging at boot, so it is taken out again: a link goes back
-# to what it pointed at (or is removed, the image kept), and a file is deleted only if an older one of the item is
-# still there. Only the item's own images are looked at.
+# to what it pointed at (or is removed, the image kept), and a file of the component is deleted only if an older one
+# of the component, which the policy takes, is still there. Every image whose target changed in the update is checked,
+# whatever its name; what is the component's, systemd-sysupdate says.
 sync_sysupdate() {
-    local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy dir in=extensions e f target older
-    local -A was=() was_link=()
+    local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy dir in=extensions e f target older files
+    local -A was=() was_link=() before=() after=()
     [[ $kind == sysext ]] || in=confexts
     dir=$ROOT/var/lib/$in
     policy=$(host_policy "$kind") || return 1
-    for e in "$dir"/*.raw; do
-        { [[ -e $e || -L $e ]] && ours "$e" "$name"; } || continue
-        was[$e]=$(realpath -m -- "$e")
-        [[ ! -L $e ]] || was_link[$e]=$(readlink -- "$e")
-    done
+    if [[ -n $policy ]]; then
+        files=$(component_files "$component") || return 1
+        while IFS= read -r f; do [[ -z $f ]] || before[$f]=1; done <<< "$files"
+        for e in "$dir"/*.raw; do
+            [[ -e $e || -L $e ]] || continue
+            was[$e]=$(realpath -m -- "$e")
+            [[ ! -L $e ]] || was_link[$e]=$(readlink -- "$e")
+        done
+    fi
     # Refresh even if the update failed: what is installed should still be merged.
     "${STOWAH_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate}" --component="$component" update >&2 || rc=1
     if [[ -n $policy ]]; then
+        files=$(component_files "$component") || return 1
+        while IFS= read -r f; do [[ -z $f ]] || after[$f]=1; done <<< "$files"
         for e in "$dir"/*.raw; do
-            { [[ -e $e || -L $e ]] && ours "$e" "$name"; } || continue
+            [[ -e $e || -L $e ]] || continue
             target=$(realpath -m -- "$e")
             [[ $target != "${was[$e]-}" ]] || continue
             policy_trusted "$kind" "$name" "$target" "$policy" && continue
             rc=1
             if [[ -L $e ]]; then
-                # back to the link as it was, if what it named is still there
-                if [[ -n ${was_link[$e]-} && -e ${was[$e]} ]] && ln -sfnT -- "${was_link[$e]}" "$e" && [[ -e $e ]]; then
-                    rm -f -- "$target"
+                # back to the link as it was, if what it named is still there & passes
+                if [[ -n ${was_link[$e]-} && -f ${was[$e]} ]] && policy_trusted "$kind" "$name" "${was[$e]}" "$policy" 2> /dev/null &&
+                    ln -sfnT -- "${was_link[$e]}" "$e" && [[ -e $e ]]; then
+                    [[ -z ${after[$target]-} ]] || rm -f -- "$target"
                     log "$item: ${e#"$ROOT"} points at ${was[$e]#"$ROOT"} again; removed ${target#"$ROOT"}, which systemd-sysupdate installed"
                 else
                     rm -f -- "$e"
-                    log "$item: NOT MERGED: removed the link ${e#"$ROOT"}; ${target#"$ROOT"} is kept, as nothing older is there"
+                    log "$item: NOT MERGED: removed the link ${e#"$ROOT"}; ${target#"$ROOT"} is kept, as nothing older passes"
                 fi
                 continue
             fi
+            if [[ -z ${after[$e]-} ]]; then
+                log "$item: ${e#"$ROOT"} is refused, but systemd-sysupdate does not list it as component $component's, so it is left: every $kind merge fails until it is removed"
+                continue
+            fi
             older=no
-            for f in "$dir"/*.raw; do
-                [[ $f != "$e" && -f $f && ! -L $f ]] && ours "$f" "$name" && older=yes
+            for f in "${!before[@]}"; do
+                [[ $f != "$e" && ${f%/*} == "$dir" && -f $f && ! -L $f ]] || continue
+                if policy_trusted "$kind" "$name" "$f" "$policy" 2> /dev/null; then
+                    older=yes
+                    break
+                fi
             done
             if [[ $older == yes ]]; then
                 rm -f -- "$e"
                 log "$item: removed ${e#"$ROOT"}, which systemd-sysupdate installed"
             else
-                log "$item: ${e#"$ROOT"} STAYS, as nothing older is there: every $kind merge fails until it is replaced (set InstancesMax=2 or more)"
+                log "$item: ${e#"$ROOT"} STAYS, as nothing older passes: every $kind merge fails until it is replaced (set InstancesMax=2 or more)"
             fi
         done
     fi

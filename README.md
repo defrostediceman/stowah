@@ -100,14 +100,17 @@ Until then it is merged from `/run`, which a reboot clears, so a crash or power 
 is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
 
 With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. On a machine that sets an image
-policy, stowah then mounts each image it installed under that policy, as above, and takes out one the policy refuses: a
-`CurrentSymlink=` goes back to the image it pointed at, as it was written, and the new image is deleted; if that image
-is gone too, the link is removed and the new image kept, and a plain file is kept too, so it is not downloaded again each run, but then every image
-of its kind fails to merge until a newer one replaces it. Set `InstancesMax=2` or more so an older one is there. On a
-machine with no image policy nothing is checked, as before. Only the item's own images are looked at: `NAME.raw`, or `NAME`
-then `_`, `.` or `-`. Let stowah alone run its components: `systemd-sysupdate.timer` updating them too would put an image
-in place that nothing checks. Stowah makes sure the extension is merged and runs `check`: it
-does not look at labels, go back or roll back.
+policy, stowah then mounts every image in `/var/lib/extensions` (or `/var/lib/confexts`) that the update changed, whatever
+its name, under that policy, as above, and takes out one the policy refuses. Which files are the component's it asks
+systemd-sysupdate (`list`, offline), before and after the update, and stops if it cannot tell. A `CurrentSymlink=` goes
+back to the image it pointed at, as it was written, if that is still there and the policy takes it, and the new image is
+deleted; otherwise the link is removed and the new image kept. A plain file of the component is deleted if an older one
+of the component, which the policy takes, is still there; otherwise it is kept, so it is not downloaded again each run,
+but then every image of its kind fails to merge until a newer one replaces it. Set `InstancesMax=2` or more so an older
+one is there. A refused image that is not the component's is left where it is, and said so. On a machine with no image
+policy nothing is checked, as before. Let stowah alone run its components: `systemd-sysupdate.timer` updating them
+too would put an image in place that nothing checks. Stowah makes sure the extension is merged and runs `check`: it does
+not look at labels, go back or roll back.
 
 ### Keeping /etc writable
 
