@@ -84,6 +84,11 @@ Skopeo only writes the signature if `registries.d` has `use-sigstore-attachments
 An extension can replace any file in `/etc` or `/usr`, so a new version is kept only if:
 
 - its signature matches `key`. There is no setting to skip that;
+- it mounts under the machine's image policy (`ImagePolicy=` in `sysext.conf` or `confext.conf`, or else systemd's
+  default): one the policy refuses, such as an image signed for a certificate the machine does not ship, would stop
+  every image of its kind from merging at the next boot. What decides that is the merge in the initramfs, which sees
+  only the certificates in `/usr/lib/verity.d`, so only those count: one in `/etc/verity.d` or `/run/verity.d` would let
+  the image merge now but not at the next boot;
 - on a machine with SELinux, every file in it has a label. Without labels a confext can block every login;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
 - `/etc` is still writable, if it was before;
@@ -94,8 +99,22 @@ Until then it is merged from `/run`, which a reboot clears, so a crash or power 
 `check` then runs again, to load the old ones. One that failed `check`, or that you rolled back, is held back until a newer one
 is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
 
-With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. Stowah only makes sure the extension
-is merged and runs `check`: it does not look at labels, go back or roll back.
+With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. On a machine that sets an image
+policy, stowah then mounts every image in `/var/lib/extensions` (or `/var/lib/confexts`, and in `NAME.raw.v` directories
+there), whatever its name, under that policy, as above, until the policy has taken it, and takes out one the policy
+refuses. What it took is kept in `/var/lib/stowah/sysext.approved` (or `confext.approved`) while the policy and the
+certificates in `/usr/lib/verity.d` stay the same, so an image a failed run left unchecked is checked by the next.
+Which files are the component's it asks systemd-sysupdate (`list --offline`, systemd 257 or later: an older one stops
+the run, as stowah cannot tell), before and after the update; if it cannot tell after the update, it still checks,
+deletes nothing and fails the run. A `CurrentSymlink=` goes
+back to the image it pointed at, as it was written, if that is still there and the policy takes it, and the new image is
+deleted; otherwise the link is removed and the new image kept. A plain file of the component is deleted if an older one
+of the component, which the policy takes, is still there; otherwise it is kept, so it is not downloaded again each run,
+but then every image of its kind fails to merge until a newer one replaces it. Set `InstancesMax=2` or more so an older
+one is there. A refused image, or link to one, that is not the component's is left where it is, and said so. On a machine with no image
+policy nothing is checked, as before. Let stowah alone run its components: `systemd-sysupdate.timer` updating them
+too would put an image in place that nothing checks. Stowah makes sure the extension is merged and runs `check`: it does
+not look at labels, go back or roll back.
 
 ### Keeping /etc writable
 
