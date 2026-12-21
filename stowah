@@ -375,17 +375,20 @@ component_files() {
 # What systemd-sysupdate installed is not tried before it is live. On a machine with an image policy, an image the
 # policy refuses would stop every image of its kind from merging at boot, so it is taken out again: a link goes back
 # to what it pointed at (or is removed, the image kept), and a file of the component is deleted only if an older one
-# of the component, which the policy takes, is still there. Every image whose target changed in the update is checked,
-# whatever its name; what is the component's, systemd-sysupdate says.
+# of the component in the same directory, which the policy takes, is still there. Every image there is checked,
+# whatever its name, until the policy has taken it: what it took is kept in STATE/KIND.approved, for this policy &
+# these certificates, so an image left unchecked by a run that failed is checked by the next. What is the component's,
+# systemd-sysupdate says.
 sync_sysupdate() {
     local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy dir in=extensions e f target older files
-    local -A was=() was_link=() before=() after=()
+    local stamp approved known=yes id
+    local -A was=() was_link=() before=() after=() ok=() seen=()
     [[ $kind == sysext ]] || in=confexts
     dir=$ROOT/var/lib/$in
     policy=$(host_policy "$kind") || return 1
     if [[ -n $policy ]]; then
         files=$(component_files "$component") || return 1
-        while IFS= read -r f; do [[ -z $f ]] || before[$f]=1; done <<< "$files"
+        while IFS= read -r f; do [[ -z $f ]] || before[$(realpath -m -- "$f")]=1; done <<< "$files"
         for e in "$dir"/*.raw; do
             [[ -e $e || -L $e ]] || continue
             was[$e]=$(realpath -m -- "$e")
@@ -395,45 +398,79 @@ sync_sysupdate() {
     # Refresh even if the update failed: what is installed should still be merged.
     "${STOWAH_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate}" --component="$component" update >&2 || rc=1
     if [[ -n $policy ]]; then
-        files=$(component_files "$component") || return 1
-        while IFS= read -r f; do [[ -z $f ]] || after[$f]=1; done <<< "$files"
-        for e in "$dir"/*.raw; do
-            [[ -e $e || -L $e ]] || continue
+        if files=$(component_files "$component"); then
+            while IFS= read -r f; do [[ -z $f ]] || after[$(realpath -m -- "$f")]=1; done <<< "$files"
+        else
+            # Checked all the same; only what is surely the component's is deleted, which is then nothing.
+            known=no rc=1
+        fi
+        # What the policy took before, while the policy & the certificates the boot trusts are the same
+        mkdir -p "$STATE"
+        approved=$STATE/$kind.approved
+        stamp=$({
+            printf '%s\n' "$policy"
+            for f in "$ROOT"/usr/lib/verity.d/*; do cat -- "$f" 2> /dev/null || true; done
+        } | sha)
+        if [[ -f $approved && $(head -n1 "$approved") == "$stamp" ]]; then
+            while IFS= read -r id; do ok[$id]=1; done < <(tail -n +2 "$approved")
+        fi
+        for e in "$dir"/*.raw "$dir"/*.raw.v/* "${!after[@]}"; do
+            [[ (-e $e || -L $e) && -z ${seen[$e]-} ]] || continue
+            seen[$e]=1
+            # Only the images merged from here, & what systemd-sysupdate put here
+            [[ $e == "$dir"/*.raw || $e == "$dir"/*.raw.v/* ]] || continue
             target=$(realpath -m -- "$e")
-            [[ $target != "${was[$e]-}" ]] || continue
-            policy_trusted "$kind" "$name" "$target" "$policy" && continue
+            [[ -f $target ]] || continue
+            id=$(stat -c '%d:%i %s %Y %n' -- "$target")
+            [[ -z ${ok[$id]-} ]] || continue
+            if policy_trusted "$kind" "$name" "$target" "$policy"; then
+                ok[$id]=1
+                continue
+            fi
             rc=1
-            if [[ -L $e ]]; then
+            if [[ -L $e && $known == yes && -z ${after[$target]-} ]]; then
+                log "$item: ${e#"$ROOT"} is refused, but systemd-sysupdate does not list ${target#"$ROOT"} as component $component's, so it is left: every $kind merge fails until it is removed"
+                continue
+            elif [[ -L $e ]]; then
                 # back to the link as it was, if what it named is still there & passes
-                if [[ -n ${was_link[$e]-} && -f ${was[$e]} ]] && policy_trusted "$kind" "$name" "${was[$e]}" "$policy" 2> /dev/null &&
+                if [[ -n ${was_link[$e]-} && ${was[$e]} != "$target" && -f ${was[$e]} ]] &&
+                    policy_trusted "$kind" "$name" "${was[$e]}" "$policy" 2> /dev/null &&
                     ln -sfnT -- "${was_link[$e]}" "$e" && [[ -e $e ]]; then
-                    [[ -z ${after[$target]-} ]] || rm -f -- "$target"
-                    log "$item: ${e#"$ROOT"} points at ${was[$e]#"$ROOT"} again; removed ${target#"$ROOT"}, which systemd-sysupdate installed"
+                    if [[ -n ${after[$target]-} ]]; then
+                        rm -f -- "$target"
+                        log "$item: ${e#"$ROOT"} points at ${was[$e]#"$ROOT"} again; removed ${target#"$ROOT"}, which systemd-sysupdate installed"
+                    else
+                        log "$item: ${e#"$ROOT"} points at ${was[$e]#"$ROOT"} again; ${target#"$ROOT"}, which systemd-sysupdate does not list as component $component's, is left"
+                    fi
                 else
                     rm -f -- "$e"
                     log "$item: NOT MERGED: removed the link ${e#"$ROOT"}; ${target#"$ROOT"} is kept, as nothing older passes"
                 fi
                 continue
             fi
-            if [[ -z ${after[$e]-} ]]; then
+            if [[ $known == no || -z ${after[$target]-} ]]; then
                 log "$item: ${e#"$ROOT"} is refused, but systemd-sysupdate does not list it as component $component's, so it is left: every $kind merge fails until it is removed"
                 continue
             fi
             older=no
             for f in "${!before[@]}"; do
-                [[ $f != "$e" && ${f%/*} == "$dir" && -f $f && ! -L $f ]] || continue
+                [[ $f != "$target" && ${f%/*} == "${target%/*}" && -f $f && ! -L $f ]] || continue
                 if policy_trusted "$kind" "$name" "$f" "$policy" 2> /dev/null; then
                     older=yes
                     break
                 fi
             done
             if [[ $older == yes ]]; then
-                rm -f -- "$e"
-                log "$item: removed ${e#"$ROOT"}, which systemd-sysupdate installed"
+                rm -f -- "$target"
+                log "$item: removed ${target#"$ROOT"}, which systemd-sysupdate installed"
             else
-                log "$item: ${e#"$ROOT"} STAYS, as nothing older passes: every $kind merge fails until it is replaced (set InstancesMax=2 or more)"
+                log "$item: ${target#"$ROOT"} STAYS, as nothing older passes: every $kind merge fails until it is replaced (set InstancesMax=2 or more)"
             fi
         done
+        {
+            echo "$stamp"
+            for id in "${!ok[@]}"; do [[ -e ${id#* * * } ]] && printf '%s\n' "$id"; done
+        } > "$approved.new" && mv -f "$approved.new" "$approved"
     fi
     refresh "$item" || rc=1
     [[ $rc == 0 ]] || die "$item: systemd-sysupdate, the merge or its check failed"

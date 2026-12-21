@@ -181,8 +181,9 @@ ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
 fake sysupdate 'd=$STOWAH_ROOT/var/lib p=${COMP:-t_}
 if [[ " $* " == *" list "* || $* == *" list" ]]; then
     [[ -z ${LIST_RC:-} ]] || exit "$LIST_RC"
+    [[ -z ${LIST_FAIL_AFTER:-} || ! -e $STOWAH_ROOT/updated ]] || exit 1
     v=${*: -1} files=()
-    for f in "$d"/extensions/"$p"*.raw "$d"/extensions.d/"$p"*.raw; do [[ -f $f && ! -L $f ]] && files+=("$f"); done
+    for f in "$d"/extensions/"$p"*.raw "$d"/extensions.d/"$p"*.raw "$d"/extensions/*.raw.v/"$p"*.raw; do [[ -f $f && ! -L $f ]] && files+=("$f"); done
     if [[ $v == list ]]; then
         printf "{\"all\":["; sep=; for f in "${files[@]}"; do x=${f##*/"$p"}; printf "%s\"%s\"" "$sep" "${x%.raw}"; sep=,; done; echo "]}"
     else
@@ -190,6 +191,7 @@ if [[ " $* " == *" list "* || $* == *" list" ]]; then
     fi
     exit 0
 fi
+touch "$STOWAH_ROOT/updated"
 [[ -z ${VACUUM:-} ]] || rm -f "$STOWAH_ROOT/var/lib/extensions/$VACUUM" "$STOWAH_ROOT/var/lib/extensions.d/$VACUUM"
 [[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }
 [[ -z ${LINKV:-} ]] || { d=$STOWAH_ROOT/var/lib; mkdir -p "$d/extensions.d" "$d/extensions" && : > "$d/extensions.d/t_$LINKV.raw" && ln -sfn "../extensions.d/t_$LINKV.raw" "$d/extensions/t.raw"; }'
@@ -208,7 +210,8 @@ printf '[sysext.t]\nsysupdate = "t"\n' | config
 ok "the only one is kept, & said loudly" "1 yes 1" "$(NEW=t_1.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_1.raw ]] && echo yes) $(grep -c 'STAYS, as nothing older passes' "$tmp/out")"
 : > "$LOG"
 ok "with no policy set, nothing is checked, as before" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect')"
-ok "nothing new, nothing checked" "0 0" "$(
+POLICY=root=signed+absent run sync > /dev/null
+ok "what the policy took is not checked again" "0 0" "$(
     : > "$LOG"
     POLICY=root=signed+absent run sync
 ) $(did 'systemd-dissect')"
@@ -260,10 +263,28 @@ fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 mkdir -p "$ext" && : > "$ext/t-extra.raw"
 ok "t-extra.raw is not an older t: t_1.raw stays" "1 t-extra.raw t_1.raw 1" "$(NEW=t_1.raw REFUSE='*t_1.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c STAYS "$tmp/out")"
-ok "an older image the policy refuses too is not one to go back to" "1 t-extra.raw t_1.raw t_2.raw 1" "$(NEW=t_2.raw REFUSE='*t_[12].raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c STAYS "$tmp/out")"
+ok "an older image the policy refuses too is not one to go back to, & is said again" "1 t-extra.raw t_1.raw t_2.raw 2" "$(NEW=t_2.raw REFUSE='*t_[12].raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c STAYS "$tmp/out")"
 : > "$LOG"
 ok "systemd-sysupdate cannot list the component: nothing is updated" "1 0 1" "$(LIST_RC=1 POLICY=root=signed+absent run sync) $(did 'sysupdate --component=t update') $(grep -c 'cannot tell from systemd-sysupdate' "$tmp/out")"
 ok "with no policy, it is not asked, as before" 0 "$(LIST_RC=1 run sync)"
+# list fails after the update: checked all the same, nothing deleted, & checked again by the next run
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" && : > "$ext/t_1.raw"
+ok "list fails after the update: the refused image is left, said, & the run fails" "1 t_1.raw t_2.raw 1" "$(LIST_FAIL_AFTER=1 NEW=t_2.raw REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c 'does not list it as component t' "$tmp/out")"
+rm -f "$tmp/root/updated"
+ok "the next run checks it again & removes it" "1 t_1.raw" "$(REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+ok "& then all is well" 0 "$(POLICY=root=signed+absent run sync)"
+# a versioned directory, NAME.raw.v
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext/t.raw.v" && : > "$ext/t.raw.v/t_1.raw"
+ok "in a .raw.v directory: the refused one is removed, the older one stays" "1 t_1.raw" "$(NEW=t.raw.v/t_2.raw REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext/t.raw.v" -mindepth 1 -printf "%f\n" | paste -sd " ")"
+# a refused link to an image that is not the component's is left, & said
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" "$tmp/root/srv" && : > "$tmp/root/srv/x.raw" && ln -s ../../../srv/x.raw "$ext/x.raw"
+ok "a refused link to what is not the component's is left" "1 yes yes 1" "$(REFUSE='*x.raw' POLICY=root=signed+absent run sync) $([[ -L $ext/x.raw ]] && echo yes) $([[ -e $tmp/root/srv/x.raw ]] && echo yes) $(grep -c 'does not list .*x.raw as component t' "$tmp/out")"
 # a verity.d that is a link elsewhere is hidden too; one that is /usr/lib/verity.d is not
 fake mount :
 fresh
