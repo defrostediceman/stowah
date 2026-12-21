@@ -196,9 +196,9 @@ touch "$STOWAH_ROOT/updated"
 [[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }
 [[ -z ${LINKV:-} ]] || { d=$STOWAH_ROOT/var/lib; mkdir -p "$d/extensions.d" "$d/extensions" && : > "$d/extensions.d/t_$LINKV.raw" && ln -sfn "../extensions.d/t_$LINKV.raw" "$d/extensions/t.raw"; }'
 fake systemd-analyze '[[ $1 == cat-config ]] || exit 0; if [[ -n ${CONF:-} ]]; then printf "%b" "$CONF"; elif [[ -n ${POLICY:-} ]]; then printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"; fi'
-fake systemd-dissect 'm=${*: -1} raw=${*: -2:1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; [[ -z ${REFUSE:-} || $1 == --umount || $raw != $REFUSE ]] || { printf "%b\n" "${REFUSE_MSG-$raw: Image does not match image policy.}" >&2; exit "${REFUSE_RC:-1}"; }
-[[ -z ${FLAKY:-} || -e $FLAKY || " $* " != *" --mount "* ]] || { : > "$FLAKY"; echo "$raw: Image does not match image policy." >&2; exit 1; }
-[[ ${DISSECT_RC:-0} == 0 ]] || printf "%b\n" "${DISSECT_ERR-$raw: Image does not match image policy.}" >&2
+fake systemd-dissect 'm=${*: -1} raw=${*: -2:1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; [[ -z ${REFUSE:-} || $1 == --umount || $raw != $REFUSE ]] || { [[ -z ${HANG:-} ]] || sleep 30; printf "%b\n" "${REFUSE_MSG-<27>$raw: Image does not match image policy.}" >&2; exit "${REFUSE_RC:-1}"; }
+[[ -z ${FLAKY:-} || -e $FLAKY || " $* " != *" --mount "* ]] || { : > "$FLAKY"; echo "<27>$raw: Image does not match image policy." >&2; exit 1; }
+[[ ${DISSECT_RC:-0} == 0 ]] || printf "%b\n" "${DISSECT_ERR-<27>$raw: Image does not match image policy.}" >&2
 exit "${DISSECT_RC:-0}"'
 fake unshare '[[ -z ${UNSHARE_RC:-} ]] || exit "$UNSHARE_RC"; shift 3; exec "$@"'
 fake mountpoint '[[ ${*: -1} == */mnt.* && -e ${*: -1}/usr ]]'
@@ -306,17 +306,19 @@ mkdir -p "$ext" && : > "$ext/t_1.raw"
 POLICY=root=signed+absent run sync > /dev/null
 ok "the check cannot run: the new image is left, said, & the run fails" "1 t_1.raw t_2.raw 1" "$(UNSHARE_RC=1 NEW=t_2.raw REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c 'could not be checked under' "$tmp/out")"
 # what systemd says is a refusal is one; any other failure is not the image's doing
-for err in 'Failed to set up loopback device for x: No such device or address' \
-    'device-mapper: reload ioctl on loop2p1-1-verity (252:0) failed: Required key not available\nFailed to mount: No space left on device' \
-    'Failed to allocate memory'; do
+for err in '<27>Failed to set up loopback device for x: No such device or address' \
+    '<31>Validation of dm-verity signature failed via the kernel, trying userspace validation instead: Key was rejected by service\n<27>Failed to mount: No space left on device' \
+    "<31>Partition root discovered with policy 'unprotected' but 'signed+absent' was required, refusing.\n<27>Failed to allocate memory" \
+    '<31>x: Image does not match image policy.' '<6>Image lacks recognized signature.'; do
     ok "not a refusal ($err): kept" "1 t_1.raw t_2.raw" "$(REFUSE='*t_2.raw' REFUSE_MSG=$err NEW=t_2.raw POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 done
+ok "a check that hangs is stopped: kept" "1 t_1.raw t_2.raw" "$(HANG=1 STOWAH_DISSECT_TIMEOUT=1 REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 ok "a refusal's words with another exit code: kept" "1 t_1.raw t_2.raw" "$(REFUSE='*t_2.raw' REFUSE_RC=2 POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 rm -f "$tmp/flake"
 ok "a refusal that does not come again: kept" "0 t_1.raw t_2.raw" "$(FLAKY=$tmp/flake POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 ok "a refusal twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_3.raw REFUSE='*t_3.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
-ok "an unrecognised signature, twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_4.raw REFUSE='*t_4.raw' REFUSE_MSG='Image lacks recognized signature.' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
-ok "a policy line, twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_5.raw REFUSE='*t_5.raw' REFUSE_MSG="Partition root discovered with policy 'unprotected' but 'signed+absent' was required, refusing." POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+ok "an unrecognised signature, twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_4.raw REFUSE='*t_4.raw' REFUSE_MSG='<27>Image lacks recognized signature.' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+ok "unlocking not permitted, twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_5.raw REFUSE='*t_5.raw' REFUSE_MSG='<27>Unlocking of Verity/LUKS volumes not permitted by policy.' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 # a versioned directory, NAME.raw.v
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
