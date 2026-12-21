@@ -28,6 +28,11 @@ mkdir rd && printf 'docker:\n  %s:\n    use-sigstore-attachments: true\n' $reg >
 : > pw
 for k in good bad; do skopeo generate-sigstore-key --output-prefix $k --passphrase-file pw > /dev/null; done
 mkdir -p /var/lib/keys && cp good.pub /var/lib/keys/
+# verity certificates: one the machine ships in /usr, which a merged sysext makes read-only later, & one it does not
+for k in trusted other; do
+    openssl req -quiet -new -x509 -newkey rsa:2048 -nodes -keyout $k.key -out $k.crt -days 1 -subj "/CN=$k" 2> /dev/null
+done
+mkdir -p /usr/lib/verity.d && cp trusted.crt /usr/lib/verity.d/
 
 # publish KIND NAME TEXT [KEY|none] [label|nolabel] [release-name]
 publish() {
@@ -189,10 +194,7 @@ ok "an empty file is fetched again" "0 yes" "$(run sync confext.net) $([[ -s $v/
 ok "still leaves nothing behind" 0 "$(find /var/lib/stowah /run/confexts /run/extensions \( -name 'fetch.*' -o -name 'mnt.*' -o -name '*new' -o -name '*.raw' -path '/run/*' \) | wc -l)"
 
 # --- the machine merges only images signed for a certificate it trusts ---
-for k in trusted other; do
-    openssl req -quiet -new -x509 -newkey rsa:2048 -nodes -keyout $k.key -out $k.crt -days 1 -subj "/CN=$k" 2> /dev/null
-done
-mkdir -p /etc/verity.d && cp trusted.crt /etc/verity.d/
+mkdir -p /etc/verity.d
 printf '[ConfExt]\nImagePolicy=root=signed+absent\n' > /etc/systemd/confext.conf.d/70-signed.conf
 rm -f $confext
 item confext sig > /etc/stowah.toml
@@ -203,7 +205,10 @@ publish_signed sig evil other
 ok "one signed for another is refused before it is tried" "1 one" "$(run sync) $(sig)"
 ok "by the image policy" 1 "$(grep -c 'under the image policy of this machine' out)"
 ok "& the good one stays merged" 0 "$(stowah status confext.sig | grep -c 'NOT MERGED')"
-rm /etc/systemd/confext.conf.d/70-signed.conf /etc/verity.d/trusted.crt
+cp other.crt /etc/verity.d/
+ok "one trusted only in /etc/verity.d, which the boot has not, is refused" "1 one" "$(run sync) $(sig)"
+ok "though systemd would merge it now" yes "$(mkdir -p m2 && systemd-dissect --image-policy=root=signed+absent --mount --read-only sig.raw m2 > /dev/null 2>&1 && systemd-dissect --umount m2 && echo yes)"
+rm /etc/systemd/confext.conf.d/70-signed.conf /etc/verity.d/other.crt
 
 systemd-confext unmerge > /dev/null 2>&1
 systemd-sysext unmerge > /dev/null 2>&1

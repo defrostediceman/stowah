@@ -177,21 +177,44 @@ ok "what a check leaves running does not block the next run" "0 0" "$(run sync) 
 kill "$(< "$tmp/root/pid")"
 ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
 # what systemd-sysupdate installs is checked as the merge would, under the machine's image policy
-fake sysupdate '[[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }'
-fake systemd-analyze '[[ -z ${POLICY:-} ]] || printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"'
+fake sysupdate '[[ -z ${NEW:-} ]] || { mkdir -p "$STOWAH_ROOT/var/lib/extensions" && : > "$STOWAH_ROOT/var/lib/extensions/$NEW"; }
+[[ -z ${LINKV:-} ]] || { d=$STOWAH_ROOT/var/lib; mkdir -p "$d/extensions.d" "$d/extensions" && : > "$d/extensions.d/t_$LINKV.raw" && ln -sfn "../extensions.d/t_$LINKV.raw" "$d/extensions/t.raw"; }'
+fake systemd-analyze '[[ $1 == cat-config ]] || exit 0; if [[ -n ${CONF:-} ]]; then printf "%b" "$CONF"; elif [[ -n ${POLICY:-} ]]; then printf "[ConfExt]\nImagePolicy=no\n[SysExt]\nImagePolicy=%s\n" "$POLICY"; fi'
 fake systemd-dissect 'm=${*: -1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }; [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && : > "$m/usr/lib/extension-release.d/extension-release.t"; }; exit "${DISSECT_RC:-0}"'
+fake unshare 'shift 3; exec "$@"'
 fake mountpoint '[[ ${*: -1} == */mnt.* && -e ${*: -1}/usr ]]'
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 ok "a new image the policy takes merges" "0 1 1" "$(NEW=t_2.raw POLICY=root=signed+absent run sync) $(did 'systemd-dissect --image-policy=root=signed+absent --mount') $(did 'systemd-sysext refresh')"
 : > "$LOG"
-ok "one it refuses is removed, & what was there merges" "1 no 1" "$(NEW=t_3.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_3.raw ]] && echo yes || echo no) $(did 'systemd-sysext refresh')"
+ok "one it refuses is removed, as an older one remains, & what was there merges" "1 no 1" "$(NEW=t_3.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_3.raw ]] && echo yes || echo no) $(did 'systemd-sysext refresh')"
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+ok "the only one is kept, & said loudly" "1 yes 1" "$(NEW=t_1.raw DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -e $tmp/root/var/lib/extensions/t_1.raw ]] && echo yes) $(grep -c 'STAYS, as nothing older is installed' "$tmp/out")"
 : > "$LOG"
-ok "with no policy set, none is given" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect --image-policy')"
+ok "with no policy set, nothing is checked, as before" "0 0" "$(NEW=t_4.raw run sync) $(did 'systemd-dissect')"
 ok "nothing new, nothing checked" "0 0" "$(
     : > "$LOG"
-    run sync
+    POLICY=root=signed+absent run sync
 ) $(did 'systemd-dissect')"
+# the policy as systemd reads it: spaces around =, an indented key, a header with spaces after it
+: > "$LOG"
+ok "ImagePolicy = with spaces" "0 1" "$(NEW=t_5.raw CONF='[SysExt]  \n   ImagePolicy = root=signed+absent  \n' run sync) $(did 'systemd-dissect --image-policy=root=signed+absent --mount')"
+: > "$LOG"
+ok "another section's is not taken" "0 0" "$(NEW=t_6.raw CONF='[ConfExt]\nImagePolicy=root=signed+absent\n[SysExt]\n' run sync) $(did 'systemd-dissect')"
+mkdir -p "$tmp/root/etc/systemd/sysext.conf.d" && : > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
+ok "with no systemd-analyze & a policy file, it stops" "1 1" "$(STOWAH_ANALYZE=/nonexistent run sync) $(grep -c 'systemd-analyze is missing' "$tmp/out")"
+rm -r "$tmp/root/etc/systemd"
+ok "with neither, it goes on" 0 "$(STOWAH_ANALYZE=/nonexistent run sync)"
+# systemd-sysupdate's CurrentSymlink layout: images in extensions.d, a link in extensions
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+ln=$tmp/root/var/lib/extensions/t.raw
+ok "a linked image the policy takes merges" "0 t_1.raw 1" "$(LINKV=1 POLICY=root=signed+absent run sync) $(basename "$(readlink "$ln")") $(did "systemd-dissect --image-policy=root=signed+absent --mount --read-only $tmp/root/var/lib/extensions.d/t_1.raw")"
+ok "one it refuses: the link goes back & the new image goes" "1 t_1.raw no" "$(LINKV=2 DISSECT_RC=1 POLICY=root=signed+absent run sync) $(basename "$(readlink "$ln")") $([[ -e $tmp/root/var/lib/extensions.d/t_2.raw ]] && echo yes || echo no)"
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+ok "with nothing before: the link goes, the image stays" "1 no yes" "$(LINKV=1 DISSECT_RC=1 POLICY=root=signed+absent run sync) $([[ -L $ln ]] && echo yes || echo no) $([[ -e $tmp/root/var/lib/extensions.d/t_1.raw ]] && echo yes)"
 
 echo "unit: $pass passed, $fail failed"
 [[ $fail == 0 ]]
