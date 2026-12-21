@@ -84,6 +84,9 @@ Skopeo only writes the signature if `registries.d` has `use-sigstore-attachments
 An extension can replace any file in `/etc` or `/usr`, so a new version is kept only if:
 
 - its signature matches `key`. There is no setting to skip that;
+- it mounts under the machine's image policy (`ImagePolicy=` in `sysext.conf` or `confext.conf`), as it would merge: one
+  that policy refuses, such as an image signed for a certificate the machine does not trust, would stop every image of its
+  kind from merging at the next boot;
 - on a machine with SELinux, every file in it has a label. Without labels a confext can block every login;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
 - `/etc` is still writable, if it was before;
@@ -94,8 +97,9 @@ Until then it is merged from `/run`, which a reboot clears, so a crash or power 
 `check` then runs again, to load the old ones. One that failed `check`, or that you rolled back, is held back until a newer one
 is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
 
-With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. Stowah only makes sure the extension
-is merged and runs `check`: it does not look at labels, go back or roll back.
+With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. Stowah mounts what it installed under
+the image policy, & labels, and removes an image that fails, then makes sure the extension is merged and runs `check`: it
+does not go back or roll back.
 
 ### Keeping /etc writable
 
