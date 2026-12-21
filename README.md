@@ -85,9 +85,10 @@ An extension can replace any file in `/etc` or `/usr`, so a new version is kept 
 
 - its signature matches `key`. There is no setting to skip that;
 - it mounts under the machine's image policy (`ImagePolicy=` in `sysext.conf` or `confext.conf`, or else systemd's
-  default), trusting only the certificates in `/usr/lib/verity.d`, as the merge at boot does: one the policy refuses,
-  such as an image signed for a certificate the machine does not ship, would stop every image of its kind from merging
-  at the next boot. A certificate in `/etc/verity.d` or `/run/verity.d` does not count, as the initramfs has not got it;
+  default): one the policy refuses, such as an image signed for a certificate the machine does not ship, would stop
+  every image of its kind from merging at the next boot. What decides that is the merge in the initramfs, which sees
+  only the certificates in `/usr/lib/verity.d`, so only those count: one in `/etc/verity.d` or `/run/verity.d` would let
+  the image merge now but not at the next boot;
 - on a machine with SELinux, every file in it has a label. Without labels a confext can block every login;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
 - `/etc` is still writable, if it was before;
@@ -100,10 +101,12 @@ is published or you name it: `stowah sync confext.myhost`. Any other failure is 
 
 With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. On a machine that sets an image
 policy, stowah then mounts each image it installed under that policy, as above, and takes out one the policy refuses: a
-`CurrentSymlink=` goes back to the image it pointed at, and the new image is deleted; with nothing older, the link is
-removed and the image kept, and a plain file is kept too, so it is not downloaded again each run, but then every image
+`CurrentSymlink=` goes back to the image it pointed at, as it was written, and the new image is deleted; if that image
+is gone too, the link is removed and the new image kept, and a plain file is kept too, so it is not downloaded again each run, but then every image
 of its kind fails to merge until a newer one replaces it. Set `InstancesMax=2` or more so an older one is there. On a
-machine with no image policy nothing is checked, as before. Stowah makes sure the extension is merged and runs `check`: it
+machine with no image policy nothing is checked, as before. Only the item's own images are looked at: `NAME.raw`, or `NAME`
+then `_`, `.` or `-`. Let stowah alone run its components: `systemd-sysupdate.timer` updating them too would put an image
+in place that nothing checks. Stowah makes sure the extension is merged and runs `check`: it
 does not look at labels, go back or roll back.
 
 ### Keeping /etc writable

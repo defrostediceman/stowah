@@ -225,7 +225,9 @@ host_policy() {
     [[ $1 == sysext ]] || section=ConfExt
     if ! command -v "$analyze" > /dev/null; then
         for c in "$ROOT"/{etc,run,usr/local/lib,usr/lib}/systemd/"$1".conf{,.d/*.conf}; do
-            [[ ! -e $c ]] || die "systemd-analyze is missing, so the image policy in ${c#"$ROOT"} cannot be read"
+            if [[ -f $c ]] && grep -qE '^[[:space:]]*ImagePolicy[[:space:]]*=' "$c"; then
+                die "systemd-analyze is missing, so the image policy in ${c#"$ROOT"} cannot be read"
+            fi
         done
         return 0
     fi
@@ -240,7 +242,7 @@ host_policy() {
 # The policy to check KIND by: the machine's, or else systemd's own default for KIND, where it names one
 check_policy() {
     local p
-    p=$(host_policy "$1")
+    p=$(host_policy "$1") || return 1
     # systemd-dissect takes no @name, so its policy as systemd-analyze spells it out
     [[ -n $p ]] || p=$("${STOWAH_ANALYZE:-systemd-analyze}" image-policy "@$1" 2> /dev/null | sed -n 's/^Analyzing policy: //p' || true)
     printf '%s' "$p"
@@ -254,8 +256,10 @@ policy_trusted() (
     trap 'rmdir "$probe"' EXIT
     # shellcheck disable=SC2016 # expanded by the inner shell, from its arguments
     unshare --mount --propagation private bash -c '
+        usr=$(realpath -m "$1/usr/lib/verity.d")
         for d in "$1"/etc/verity.d "$1"/run/verity.d "$1"/usr/local/lib/verity.d; do
-            [[ ! -d $d ]] || mount -t tmpfs -o ro,mode=0755 none "$d" || exit 1
+            [[ -d $d && ! -L $d && $(realpath -m "$d") != "$usr" ]] || continue
+            mount -t tmpfs -o ro,mode=0755 none "$d" || exit 1
         done
         systemd-dissect ${2:+--image-policy="$2"} --mount --read-only "$3" "$4" && systemd-dissect --umount "$4"' \
         - "$ROOT" "$policy" "$raw" "$probe" >&2 ||
@@ -268,7 +272,7 @@ inspect_extension() (
     kind=$1 name=$2 raw=$3
     release=etc/extension-release.d
     [[ $kind == sysext ]] && release=usr/lib/extension-release.d
-    policy=$(check_policy "$kind")
+    policy=$(check_policy "$kind") || exit 1
     policy_trusted "$kind" "$name" "$raw" "$policy" || exit 1
     mnt=$(mktemp -d "$STATE/mnt.XXXXXX") || die "$kind.$name: cannot make a mount point"
     trap 'mountpoint -q "$mnt" && systemd-dissect --umount "$mnt"; rmdir "$mnt"' EXIT
@@ -340,44 +344,58 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
 # The check may also load the settings into what is running, so load the old ones again.
 reload_old() { if is_merged "$1"; then run_check "$1" || true; fi; }
 
-# Each image in the directory an item's kind merges from, & what it resolves to: path<TAB>target
-entries() {
-    local in=extensions e
-    [[ $1 == sysext ]] || in=confexts
-    for e in "$ROOT/var/lib/$in"/*.raw; do
-        [[ -e $e || -L $e ]] && printf '%s\t%s\n' "$e" "$(realpath -m -- "$e")"
-    done
+# Whether FILE is one of item NAME's: NAME.raw, or NAME then _, . or - (as NAME_VERSION.raw)
+ours() {
+    local b=${1##*/}
+    [[ $b == "$2.raw" || $b == "$2"[_.-]* ]]
 }
 
 # What systemd-sysupdate installed is not tried before it is live. On a machine with an image policy, an image the
 # policy refuses would stop every image of its kind from merging at boot, so it is taken out again: a link goes back
-# to what it pointed at (or is removed, the image kept), and a file is deleted only if an older one remains.
+# to what it pointed at (or is removed, the image kept), and a file is deleted only if an older one of the item is
+# still there. Only the item's own images are looked at.
 sync_sysupdate() {
-    local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy before e target old
-    policy=$(host_policy "$kind")
-    before=$(entries "$kind")
+    local item=$1 component=$2 kind=${1%%.*} name=${1#*.} rc=0 policy dir in=extensions e f target older
+    local -A was=() was_link=()
+    [[ $kind == sysext ]] || in=confexts
+    dir=$ROOT/var/lib/$in
+    policy=$(host_policy "$kind") || return 1
+    for e in "$dir"/*.raw; do
+        { [[ -e $e || -L $e ]] && ours "$e" "$name"; } || continue
+        was[$e]=$(realpath -m -- "$e")
+        [[ ! -L $e ]] || was_link[$e]=$(readlink -- "$e")
+    done
     # Refresh even if the update failed: what is installed should still be merged.
     "${STOWAH_SYSUPDATE:-/usr/lib/systemd/systemd-sysupdate}" --component="$component" update >&2 || rc=1
     if [[ -n $policy ]]; then
-        while IFS=$'\t' read -r e target; do
-            [[ -n $e ]] || continue
-            old=$(awk -F'\t' -v e="$e" '$1 == e { print $2 }' <<< "$before")
-            [[ $target != "$old" ]] || continue
+        for e in "$dir"/*.raw; do
+            { [[ -e $e || -L $e ]] && ours "$e" "$name"; } || continue
+            target=$(realpath -m -- "$e")
+            [[ $target != "${was[$e]-}" ]] || continue
             policy_trusted "$kind" "$name" "$target" "$policy" && continue
             rc=1
-            if [[ -L $e && -n $old && -e $old ]]; then
-                link "$old" "$e" && rm -f "$target"
-                log "$item: ${e#"$ROOT"} points at ${old#"$ROOT"} again; removed ${target#"$ROOT"}, which systemd-sysupdate installed"
-            elif [[ -L $e ]]; then
-                rm -f "$e"
-                log "$item: NOT MERGED: removed the link ${e#"$ROOT"}; ${target#"$ROOT"} is kept, as nothing older is installed"
-            elif grep -q "^$ROOT/var/lib/[a-z]*/$name" <<< "$(cut -f1 <<< "$before" | grep -vxF "$e")"; then
-                rm -f "$e"
+            if [[ -L $e ]]; then
+                # back to the link as it was, if what it named is still there
+                if [[ -n ${was_link[$e]-} && -e ${was[$e]} ]] && ln -sfnT -- "${was_link[$e]}" "$e" && [[ -e $e ]]; then
+                    rm -f -- "$target"
+                    log "$item: ${e#"$ROOT"} points at ${was[$e]#"$ROOT"} again; removed ${target#"$ROOT"}, which systemd-sysupdate installed"
+                else
+                    rm -f -- "$e"
+                    log "$item: NOT MERGED: removed the link ${e#"$ROOT"}; ${target#"$ROOT"} is kept, as nothing older is there"
+                fi
+                continue
+            fi
+            older=no
+            for f in "$dir"/*.raw; do
+                [[ $f != "$e" && -f $f && ! -L $f ]] && ours "$f" "$name" && older=yes
+            done
+            if [[ $older == yes ]]; then
+                rm -f -- "$e"
                 log "$item: removed ${e#"$ROOT"}, which systemd-sysupdate installed"
             else
-                log "$item: ${e#"$ROOT"} STAYS, as nothing older is installed: every $kind merge fails until it is replaced (set InstancesMax=2 or more)"
+                log "$item: ${e#"$ROOT"} STAYS, as nothing older is there: every $kind merge fails until it is replaced (set InstancesMax=2 or more)"
             fi
-        done < <(entries "$kind")
+        done
     fi
     refresh "$item" || rc=1
     [[ $rc == 0 ]] || die "$item: systemd-sysupdate, the merge or its check failed"
