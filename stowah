@@ -805,14 +805,34 @@ kernel_dirs() {
     return 0
 }
 
-# Keep the running kernel's & the two fetched last of the others, which cover a staged deployment's & a rollback's
-# (bootc does not say which kernels its deployments have): the links & versions of any other kernel go.
+# The kernels the boot loader's entries start, so a staged deployment's & a rollback's, read from each UKI & from the
+# kernel file each entry names (vmlinuz-VERSION). Nothing when they cannot be read, as without root or bootctl.
+boot_kernels() {
+    local dir f entries
+    command -v bootctl > /dev/null || return 0
+    for dir in $(bootctl --print-esp-path 2> /dev/null) $(bootctl --print-boot-path 2> /dev/null); do
+        [[ -d $dir ]] || continue
+        while IFS= read -r -d '' f; do
+            bootctl kernel-inspect "$f" 2> /dev/null | sed -n 's/^ *Version: *//p'
+        done < <(find "$dir/EFI/Linux" -name '*.efi' -print0 2> /dev/null)
+        entries=("$dir"/loader/entries/*.conf)
+        ((${#entries[@]} == 0)) ||
+            sed -n 's|^linux[[:space:]].*/vmlinuz-\([^/[:space:]]*\)[[:space:]]*$|\1|p' "${entries[@]}" 2> /dev/null
+    done | sort -u
+}
+
+# Keep the running kernel's, the one in hand's & those of the kernels the boot loader can start: the links & versions of
+# any other kernel go. When the boot loader's kernels cannot be read, keep the two fetched last of the others instead,
+# which cover a staged deployment's & a rollback's.
 prune_kernels() {
-    local item=$1 keep d l n=0
+    local item=$1 keep d l k n=0 booted
     local -A kept=()
     [[ $(get "$item" kernel) == true ]] || return 0
     keep=$STATE/sysext/${item#*.}-$RUNNING
-    kept[$keep]=1
+    kept[$keep]=1 kept[$STATE/sysext/${item#*.}-$KERNEL]=1
+    booted=$(boot_kernels)
+    for k in $booted; do kept[$STATE/sysext/${item#*.}-$k]=1; done
+    [[ -z $booted ]] || n=2
     # the others, fetched last first
     while IFS= read -r d; do
         [[ -n $d && $d != "$keep" && $n -lt 2 ]] || continue
