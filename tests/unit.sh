@@ -19,6 +19,8 @@ fresh() {
     export STOWAH_ROOT="$tmp/root"
 }
 config() { cat > "$tmp/root/etc/stowah.toml"; }
+# the boot loader's kernels: none unless ESP is set, each UKI there a file holding its kernel's version
+fake bootctl 'case $1 in --print-esp-path) [[ -n ${ESP:-} ]] && echo "$ESP" || exit 1 ;; kernel-inspect) echo "    Version: $(< "$2")" ;; *) exit 1 ;; esac'
 run() {
     "$stowah" "$@" > "$tmp/out" 2>&1
     echo $?
@@ -424,6 +426,9 @@ ok "a fourth: the other fetched first goes, link & versions" "0 no no yes yes ye
 mkdir -p "$state/nvidia-open-1.0" && echo sysext.nvidia-open > "$state/nvidia-open-1.0/item" && ln -sfn "$state/nvidia-open-1.0/x/nvidia-open-1.0.raw" "$ext/nvidia-open-1.0.raw"
 ok "after a reboot into the next kernel: it & the one before stay" "0 yes yes" "$(UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes)"
 ok "another item whose name starts the same is left alone" "yes yes" "$([[ -d $state/nvidia-open-1.0 ]] && echo yes) $([[ -L $ext/nvidia-open-1.0.raw ]] && echo yes)"
+# the boot loader starts 3.0 & 4.0: 1.0, though synced last, goes, & 4.0 stays
+mkdir -p "$tmp/esp/EFI/Linux/bootc" && echo 3.0-1.x86_64 > "$tmp/esp/EFI/Linux/bootc/a.efi" && echo 4.0-1.x86_64 > "$tmp/esp/EFI/Linux/bootc/b.efi"
+ok "with the boot loader's kernels: theirs stay & the rest go" "0 no yes yes" "$(ESP=$tmp/esp UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-4.0-1.x86_64.raw ]] && echo yes || echo no)"
 
 # a running kernel that cannot be one (Debian's '+') stops only the kernel-bound items
 fresh

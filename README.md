@@ -160,8 +160,10 @@ Rotating the key that signs extensions: first ship an OS release that trusts bot
 then sign with the new key, then drop the old certificate in a later release. A machine never trusts only the new one
 while it still has images signed with the old.
 
-stowah keeps the running kernel's and the two fetched last of the others, which cover a staged deployment and a
-rollback (bootc does not say which kernel each has), and removes the links and versions of any other. `stowah status`
+stowah keeps the running kernel's, the one it is fetching, and those of every kernel the boot loader can start (read
+with `bootctl` from each UKI, or from each entry's `vmlinuz-VERSION`), so a staged deployment's and a rollback's, and
+removes the links and versions of any other. If the boot loader's kernels cannot be read, it keeps the two fetched last
+of the others instead. `stowah status`
 shows a line for each kernel.
 
 ### Keeping /etc writable
