@@ -964,15 +964,23 @@ trust_root_ok() {
 # stowah.service may hold what a shell lacks, such as a registry login it loads as a credential: a plain `stowah sync`
 # by hand starts it & shows its log. Anything else that changes the machine needs root.
 as_service() {
-    local command=$1 rc=0 id
+    local command=$1 rc=0 id before out
     shift
     [[ -z $ROOT && ($command == sync || $command == fetch || $command == rollback) ]] || return 0
     [[ $(< /proc/self/cgroup) != */stowah.service ]] || return 0
     if [[ $command == sync && $# == 0 ]] && systemctl cat stowah.service > /dev/null 2>&1; then
         log "running stowah.service, which has its logins: systemctl start stowah.service"
+        before=$(systemctl show -P InvocationID stowah.service)
         systemctl start stowah.service || rc=$?
         id=$(systemctl show -P InvocationID stowah.service)
-        [[ -z $id ]] || journalctl -q -o cat --no-pager _SYSTEMD_INVOCATION_ID="$id" | grep '^stowah: ' >&2 || true
+        # no new run: refused, a condition not met, or its start limit
+        [[ -n $id && $id != "$before" ]] || die "stowah.service did not run: systemctl status stowah.service"
+        # its last lines may not be in the journal yet
+        journalctl --sync 2> /dev/null || sleep 1
+        out=$(journalctl -q -o cat --no-pager _SYSTEMD_INVOCATION_ID="$id" 2> /dev/null |
+            grep -vE '^(Start(ing|ed) |Finished |stowah\.service: )' || true)
+        [[ -n $out ]] || log "cannot read its log: journalctl -u stowah.service, as root or in systemd-journal"
+        [[ -z $out ]] || echo "$out" >&2
         exit "$rc"
     fi
     ((EUID == 0)) || die "$command needs root: run0 stowah $command $*"
