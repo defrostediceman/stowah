@@ -153,6 +153,21 @@ mkdir -p "$tmp/root/var/lib/stowah"
 ) 9> "$tmp/root/var/lib/stowah/lock"
 ok "two at once" 1 "$(cat "$tmp/rc")"
 
+# --- Flatpak ---
+fresh
+fake flatpak 'case $1 in remotes) printf "%s\n" ${REMOTES:-fedora} ;; install) exit "${FLATPAK_RC:-0}" ;; esac'
+printf '[flatpak.disks]\napp = "org.gnome.DiskUtility"\n' | config
+ok "flatpak: Flathub added, the app installed or updated" "0 1 1" "$(run sync) $(did 'flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo') $(did 'flatpak install --system --noninteractive --or-update flathub org.gnome.DiskUtility')"
+: > "$LOG"
+ok "flatpak: a remote already there is not added again" "0 0" "$(REMOTES=flathub run sync) $(did 'flatpak remote-add')"
+ok "flatpak: a failed install fails" 1 "$(REMOTES=flathub FLATPAK_RC=1 run sync)"
+printf '[flatpak.x]\napp = "org.example.X"\nremote = "mine"\n' | config
+ok "flatpak: another remote that is not there, without url: fails" 1 "$(run sync)"
+for bad in 'app = "DiskUtility"' 'app = "org.gnome"' 'app = "org.gnome.Disk Utility"' 'app = "o.g.D"\nremote = "a b"' 'app = "o.g.D"\nurl = "http://x"'; do
+    printf "[flatpak.x]\n$bad\n" > "$tmp/c.toml"
+    ok "flatpak refused: $bad" 1 "$(run check -c "$tmp/c.toml")"
+done
+
 # --- Homebrew ---
 fake brew 'case $1 in bundle) exit "${BREW_RC:-0}" ;; esac'
 fresh
