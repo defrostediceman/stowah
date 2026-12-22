@@ -179,14 +179,18 @@ writable, but drops every change, new users and passwords included, at each upda
 
 ## Private registries
 
-For root's downloads, point `REGISTRY_AUTH_FILE` at a login file, such as a systemd credential:
+`stowah.service` imports a credential named `stowah.registry`, a login file as Podman writes them, & uses it for root's
+downloads. Seal it on the machine itself, so it is in no repository & no image, & only that machine's TPM opens it:
 
-```ini
-# /etc/systemd/system/stowah.service.d/login.conf
-[Service]
-LoadCredentialEncrypted=registry:/etc/credstore.encrypted/registry
-Environment=REGISTRY_AUTH_FILE=%d/registry
 ```
+read -rs TOKEN; printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$(printf '%s:%s' "$USER" "$TOKEN" | base64 -w0)" |
+    run0 systemd-creds encrypt --with-key=tpm2 --tpm2-pcrs=7 --name=stowah.registry - /etc/credstore.encrypted/stowah.registry
+unset TOKEN
+```
+
+`--tpm2-pcrs=7` also binds it to the Secure Boot state, so another OS booted on the machine cannot open it; a change to
+the Secure Boot keys or the forbidden list (a firmware update can bring one) means sealing it again. Use a token that can
+only read packages, & that expires. `REGISTRY_AUTH_FILE` set in the service's environment takes precedence.
 
 Only the service has that login. So a plain `stowah sync`, by anyone, starts `stowah.service` & shows its log; with
 items or `-c` it runs where it is, as do `fetch` & `rollback`, which need root (`run0 stowah ...`).
