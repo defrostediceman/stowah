@@ -188,7 +188,8 @@ LoadCredentialEncrypted=registry:/etc/credstore.encrypted/registry
 Environment=REGISTRY_AUTH_FILE=%d/registry
 ```
 
-Only the service has that login, so use `systemctl restart stowah` rather than `stowah sync`.
+Only the service has that login. So a plain `stowah sync`, by anyone, starts `stowah.service` & shows its log; with
+items or `-c` it runs where it is, as do `fetch` & `rollback`, which need root (`run0 stowah ...`).
 It is not passed to other users' Podman, which uses that user's own login.
 
 ## Development
