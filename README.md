@@ -9,6 +9,7 @@ For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and soft
 | `confext` | skopeo, from any OCI registry, public or private | `/var/lib/confexts`, merged into `/etc` |
 | `sysext` | the same, or systemd-sysupdate | `/var/lib/extensions`, merged into `/usr` |
 | `brew` | Homebrew, from a Brewfile | Homebrew's prefix |
+| `flatpak` | Flatpak, from Flathub or another remote | every user's apps (`--system`) |
 
 ## Use
 
@@ -26,6 +27,9 @@ check = "systemctl is-active sshd"
 [brew.cli]
 file = "/usr/share/me/Brewfile"
 user = "core"
+
+[flatpak.disks]
+app = "org.gnome.DiskUtility"
 ```
 
 ```sh
@@ -43,7 +47,7 @@ stowah fetch --kernel K         # put kernel-bound sysexts in place for kernel K
 
 ## Install
 
-Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podman or Homebrew if you list those kinds.
+Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podman, Homebrew or Flatpak if you list those kinds.
 On Fedora, `systemd-dissect` is in `systemd-container`.
 
 Take `stowah` and its units from a [release](https://github.com/defrostediceman/stowah/releases), or run `just install`.
@@ -66,6 +70,9 @@ strings without escapes, `true` and `false`. Anything else is an error, and so i
 | `kernel` | sysext | `true`: one image for each kernel, such as kernel modules. See [Kernel-bound sysexts](#kernel-bound-sysexts) |
 | `file` | brew | Full path of the Brewfile |
 | `upgrade` | brew | `true` also upgrades every other installed package |
+| `app` | flatpak | The application ID, such as `org.gnome.DiskUtility`. Each sync installs it or updates it |
+| `remote` | flatpak | The remote it comes from, `flathub` by default, which is added if it is not there |
+| `url` | flatpak | The `.flatpakrepo` address to add another remote from |
 
 A container for a user other than root needs that user to have a session or lingering (`loginctl enable-linger`).
 Container images are checked by the machine's own `/etc/containers/policy.json`.

@@ -43,6 +43,7 @@ readonly -A KEYS=(
     ['sysext']=" image key check sysupdate kernel "
     ['confext']=" image key check "
     ['brew']=" file user upgrade "
+    ['flatpak']=" app remote url "
 )
 
 read_config() {
@@ -122,6 +123,13 @@ check_item() {
             [[ $(get "$item" file) == /* ]] || die "$item: file must be the full path of a Brewfile"
             [[ $(get "$item" user root) != root ]] || die "$item: user is missing (Homebrew refuses root)"
             [[ $(get "$item" upgrade false) =~ ^(true|false)$ ]] || die "$item: upgrade is true or false"
+            ;;
+        flatpak)
+            [[ $(get "$item" app) =~ ^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*){2,}$ ]] ||
+                die "$item: app is an application ID, such as org.gnome.DiskUtility"
+            [[ $(get "$item" remote flathub) =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || die "$item: remote is a remote's name"
+            [[ -z $(get "$item" url) || $(get "$item" url) =~ ^https://[^[:space:]\"]+$ ]] ||
+                die "$item: url is the https address of the remote's .flatpakrepo"
             ;;
     esac
 }
@@ -899,10 +907,28 @@ sync_brew() {
 
 # --- commands ---
 
+# --- Flatpak ---
+
+# A Flatpak app for every user (--system), installed or updated from its remote, added first if it is not there: Flathub's
+# address is known, another's comes from url.
+sync_flatpak() {
+    local item=flatpak.$1 app remote url
+    app=$(get "$item" app) remote=$(get "$item" remote flathub) url=$(get "$item" url)
+    command -v flatpak > /dev/null || die "flatpak is not installed"
+    [[ -n $url || $remote != flathub ]] || url=https://dl.flathub.org/repo/flathub.flatpakrepo
+    if ! flatpak remotes --system --columns=name | grep -qxF "$remote"; then
+        [[ -n $url ]] || die "$item: there is no remote $remote, & no url to add it from"
+        flatpak remote-add --system --if-not-exists "$remote" "$url" >&2 || die "$item: cannot add the remote $remote"
+    fi
+    flatpak install --system --noninteractive --or-update "$remote" "$app" >&2 || die "$item: cannot install $app"
+    log "$item: up to date"
+}
+
 sync_item() {
     case ${1%%.*} in
         container) sync_container "${1#*.}" ;;
         brew) sync_brew "${1#*.}" ;;
+        flatpak) sync_flatpak "${1#*.}" ;;
         *) sync_extension "$1" ;;
     esac
 }
@@ -922,6 +948,7 @@ status_item() {
             state=${state:0:12}
             ;;
         brew) state="see: brew bundle check --file=$(get "$item" file)" ;;
+        flatpak) state=$(flatpak info --system --show-commit "$(get "$item" app)" 2> /dev/null || true) state=${state:0:12} ;;
         sysext) if [[ $(get "$item" kernel) == true ]]; then
             status_kernels "$item"
             return
