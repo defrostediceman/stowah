@@ -989,6 +989,9 @@ as_service() {
 main() {
     local command=${1:-} config="" kernel="" kernel_set=no trust="" item rc failed=0 stopped="" wanted
     [[ $# == 0 ]] || shift
+    if [[ -z ${REGISTRY_AUTH_FILE:-} && -n ${CREDENTIALS_DIRECTORY:-} && -r $CREDENTIALS_DIRECTORY/stowah.registry ]]; then
+        export REGISTRY_AUTH_FILE=$CREDENTIALS_DIRECTORY/stowah.registry
+    fi
     case $command in
         sync | fetch | embed | status | check | rollback) ;;
         version | --version)

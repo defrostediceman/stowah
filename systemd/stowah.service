@@ -9,6 +9,8 @@ ConditionPathExists=|/usr/lib/stowah/stowah.toml
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/stowah sync
+# A login for private registries, sealed on the machine: see the README
+ImportCredential=stowah.registry
 TimeoutStartSec=1h
 # No sandboxing: options that give the service its own mounts hide the merge from the system.
 
