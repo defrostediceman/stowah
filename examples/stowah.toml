@@ -1,4 +1,4 @@
-# Every kind stowah knows. Copy what you need to /etc/stowah.toml.
+# Every kind stowah knows. Copy what you need to /etc/stowah/config.toml.
 
 # A container image, kept up to date in a user's Podman storage (root by default).
 [container.web]

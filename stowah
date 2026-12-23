@@ -24,7 +24,8 @@ usage: stowah COMMAND [-c FILE] [--kernel K [--trust-root DIR]] [ITEM...]
   version
 
 An ITEM is KIND.NAME, such as container.web. With none, every item is done.
-FILE defaults to /etc/stowah.toml, or else /usr/lib/stowah/stowah.toml.
+FILE defaults to /etc/stowah/config.toml, or else /usr/lib/stowah/stowah.toml.
+sync does confexts first: if they change FILE, the rest is done as it now says.
 USAGE
 }
 
@@ -84,6 +85,11 @@ read_config() {
             [[ $other != sysext."${item#*.}"-* ]] || die "$other: its name could be $item's for a kernel; rename one"
         done
     done
+}
+
+reread_config() {
+    CFG=() SEEN=() ITEMS=()
+    read_config "$1"
 }
 
 get() { printf '%s' "${CFG[$1.$2]:-${3:-}}"; }
@@ -816,14 +822,14 @@ kernel_dirs() {
 # The kernels the boot loader's entries start, so a staged deployment's & a rollback's, read from each UKI & from the
 # kernel file each entry names (vmlinuz-VERSION). Nothing when they cannot be read, as without root or bootctl.
 boot_kernels() {
-    local dir f entries
+    local esp f entries
     command -v bootctl > /dev/null || return 0
-    for dir in $(bootctl --print-esp-path 2> /dev/null) $(bootctl --print-boot-path 2> /dev/null); do
-        [[ -d $dir ]] || continue
+    for esp in $(bootctl --print-esp-path 2> /dev/null) $(bootctl --print-boot-path 2> /dev/null); do
+        [[ -d $esp ]] || continue
         while IFS= read -r -d '' f; do
             bootctl kernel-inspect "$f" 2> /dev/null | sed -n 's/^ *Version: *//p'
-        done < <(find "$dir/EFI/Linux" -name '*.efi' -print0 2> /dev/null)
-        entries=("$dir"/loader/entries/*.conf)
+        done < <(find "$esp/EFI/Linux" -name '*.efi' -print0 2> /dev/null)
+        entries=("$esp"/loader/entries/*.conf)
         ((${#entries[@]} == 0)) ||
             sed -n 's|^linux[[:space:]].*/vmlinuz-\([^/[:space:]]*\)[[:space:]]*$|\1|p' "${entries[@]}" 2> /dev/null
     done | sort -u
@@ -837,9 +843,9 @@ prune_kernels() {
     local -A kept=()
     [[ $(get "$item" kernel) == true ]] || return 0
     keep=$STATE/sysext/${item#*.}-$RUNNING
-    kept[$keep]=1 kept[$STATE/sysext/${item#*.}-$KERNEL]=1
+    kept[$keep]=1 kept["$STATE/sysext/${item#*.}-$KERNEL"]=1
     booted=$(boot_kernels)
-    for k in $booted; do kept[$STATE/sysext/${item#*.}-$k]=1; done
+    for k in $booted; do kept["$STATE/sysext/${item#*.}-$k"]=1; done
     [[ -z $booted ]] || n=2
     # the others, fetched last first
     while IFS= read -r d; do
@@ -1033,8 +1039,21 @@ as_service() {
     ((EUID == 0)) || die "$command needs root: run0 stowah $command $*"
 }
 
+default_config() {
+    if [[ -e $ROOT/etc/stowah/config.toml ]]; then
+        echo "$ROOT/etc/stowah/config.toml"
+    elif [[ -e $ROOT/etc/stowah.toml ]]; then
+        log "reading $ROOT/etc/stowah.toml, the old place: move it to /etc/stowah/config.toml"
+        echo "$ROOT/etc/stowah.toml"
+    else
+        echo "$ROOT/usr/lib/stowah/stowah.toml"
+    fi
+}
+
+config_sum() { sha < "$1" 2> /dev/null || true; }
+
 main() {
-    local command=${1:-} config="" kernel="" kernel_set=no trust="" item rc failed=0 stopped="" wanted
+    local command=${1:-} config="" given="" kernel="" kernel_set=no trust="" item failed=0 stopped="" wanted
     [[ $# == 0 ]] || shift
     if [[ -z ${REGISTRY_AUTH_FILE:-} && -n ${CREDENTIALS_DIRECTORY:-} && -r $CREDENTIALS_DIRECTORY/stowah.registry ]]; then
         export REGISTRY_AUTH_FILE=$CREDENTIALS_DIRECTORY/stowah.registry
@@ -1063,13 +1082,13 @@ main() {
                     exit 2
                 }
                 case $1 in
-                    -c) config=$2 ;;
+                    -c) config=$2 given=yes ;;
                     --kernel) kernel=$2 kernel_set=yes ;;
                     *) trust=$2 ;;
                 esac
                 shift 2
                 ;;
-            -c?*) config=${1#-c} && shift ;;
+            -c?*) config=${1#-c} given=yes && shift ;;
             --kernel=*) kernel=${1#*=} kernel_set=yes && shift ;;
             --trust-root=*) trust=${1#*=} && shift ;;
             --) shift && break ;;
@@ -1096,10 +1115,7 @@ main() {
         trust_root_ok "$TRUST_ROOT"
     fi
     wanted=("$@")
-    if [[ -z $config ]]; then
-        config=$ROOT/etc/stowah.toml
-        [[ -e $config ]] || config=$ROOT/usr/lib/stowah/stowah.toml
-    fi
+    [[ -n $config ]] || config=$(default_config)
     read_config "$config"
     for item in "${wanted[@]}"; do [[ -n ${SEEN[$item]:-} ]] || die "$item is not in $config"; done
     NAMED=yes
@@ -1130,11 +1146,43 @@ main() {
         fi
         rm -rf "$STATE"/fetch.*
     fi
-    # One bad item must not stop the rest. A plain subshell, not `f || ...`, which
-    # would switch off errexit inside it.
-    # Stopped, it waits for the item in hand to undo what it was trying.
     trap stopped=1 TERM INT HUP
+    if [[ $command != sync ]]; then
+        do_items "${wanted[@]}"
+        return "$failed"
+    fi
+
+    # A confext may ship the config itself: do them first, & then the rest as the config now says
+    local confexts=() rest=() sum
     for item in "${wanted[@]}"; do
+        if [[ $item == confext.* ]]; then confexts+=("$item"); else rest+=("$item"); fi
+    done
+    sum=$(config_sum "$config")
+    do_items "${confexts[@]}"
+    if [[ -z $given && $(default_config 2> /dev/null) != "$config" ]]; then
+        config=$(default_config 2> /dev/null) sum=
+    fi
+    if [[ $NAMED == no && $(config_sum "$config") != "$sum" ]]; then
+        if (reread_config "$config") 2> /dev/null; then
+            log "$config changed: reading it again"
+            reread_config "$config"
+            rest=()
+            for item in "${ITEMS[@]}"; do [[ $item == confext.* ]] || rest+=("$item"); done
+        else
+            log "$config changed & is not valid now: the rest is done as it was"
+            failed=1
+        fi
+    fi
+    do_items "${rest[@]}"
+    return "$failed"
+}
+
+# One bad item must not stop the rest. A plain subshell, not `f || ...`, which
+# would switch off errexit inside it.
+# Stopped, it waits for the item in hand to undo what it was trying.
+do_items() {
+    local item rc
+    for item; do
         set +e
         (
             set -e
@@ -1148,7 +1196,6 @@ main() {
         }
         [[ -z $stopped ]] || die "stopped"
     done
-    return "$failed"
 }
 
 [[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"
