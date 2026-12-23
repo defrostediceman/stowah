@@ -34,10 +34,11 @@ for k in trusted other; do
 done
 mkdir -p /usr/lib/verity.d && cp trusted.crt /usr/lib/verity.d/
 
-# publish KIND NAME TEXT [KEY|none] [label|nolabel] [release-name]
+# publish KIND NAME TEXT [KEY|none] [label|nolabel|unknown] [release-name]
 publish() {
     local kind=$1 name=$2 key=${4:-good} label=(-xattrs-exclude '^security.selinux' -xattrs-add security.selinux=system_u:object_r:etc_t:s0) t dir rel
-    [[ ${5:-label} == label ]] || label=(-xattrs-exclude '^security.selinux')
+    [[ ${5:-label} != nolabel ]] || label=(-xattrs-exclude '^security.selinux')
+    [[ ${5:-label} != unknown ]] || label=(-xattrs-exclude '^security.selinux' -xattrs-add security.selinux=system_u:object_r:stowah_test_newer_t:s0)
     t=$(mktemp -d -p "$work")
     if [[ $kind == confext ]]; then dir=etc rel=etc/extension-release.d; else dir=usr/share rel=usr/lib/extension-release.d; fi
     mkdir -p "$t/$dir" "$t/$rel"
@@ -119,6 +120,8 @@ ok "wrong release file refused" "1 three" "$(run sync) $(etc)"
 if grep -qw selinuxfs /proc/filesystems; then
     publish confext net evil good nolabel
     ok "unlabelled refused" "1 three" "$(run sync) $(etc)"
+    publish confext net evil good unknown
+    ok "a label this policy does not know refused" "1 three" "$(run sync) $(etc)"
 else
     echo "skip unlabelled image: no SELinux here"
 fi
