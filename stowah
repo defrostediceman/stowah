@@ -44,14 +44,14 @@ readonly -A KEYS=(
     ['sysext']=" image key check sysupdate kernel "
     ['confext']=" image key check "
     ['brew']=" file user upgrade "
-    ['flatpak']=" app remote url "
+    ['flatpak']=" app remote url github tag asset sha256 "
 )
 
 read_config() {
     local file=$1 line n=0 item="" kind key value
     local blank='^[[:space:]]*(#.*)?$' end='[[:space:]]*(#.*)?$'
     local table='^[[:space:]]*\[([a-z]+)\.([A-Za-z0-9_-]+)\]'
-    local pair='^[[:space:]]*([a-z]+)[[:space:]]*=[[:space:]]*'
+    local pair='^[[:space:]]*([a-z][a-z0-9]*)[[:space:]]*=[[:space:]]*'
     [[ -r $file && ! -d $file ]] || die "cannot read config $file"
     while IFS= read -r line || [[ -n $line ]]; do
         n=$((n + 1))
@@ -95,7 +95,7 @@ reread_config() {
 get() { printf '%s' "${CFG[$1.$2]:-${3:-}}"; }
 
 check_item() {
-    local item=$1 image key
+    local item=$1 image key a
     image=$(get "$item" image) key=$(get "$item" key)
     # {kernel} stands for a kernel's version, which a tag can hold
     [[ $(get "$item" kernel) != true ]] || image=${image//\{kernel\}/0}
@@ -136,6 +136,15 @@ check_item() {
             [[ $(get "$item" remote flathub) =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || die "$item: remote is a remote's name"
             [[ -z $(get "$item" url) || $(get "$item" url) =~ ^https://[^[:space:]\"]+$ ]] ||
                 die "$item: url is the https address of the remote's .flatpakrepo"
+            if [[ -n ${CFG[$item.github]:-} ]]; then
+                [[ $(get "$item" github) =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "$item: github is a repository, such as owner/repo"
+                [[ $(get "$item" tag v) =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "$item: tag is a release's tag, such as v1.2.3"
+                a=$(get "$item" asset x)
+                [[ ${a//\{arch\}/} =~ ^[A-Za-z0-9._*?+-]+$ ]] || die "$item: asset is a file name pattern, such as *.{arch}.flatpak"
+                [[ $(get "$item" sha256 "$(printf %064d 0)") =~ ^[0-9A-Fa-f]{64}$ ]] || die "$item: sha256 is the bundle's, 64 hex digits"
+            else
+                [[ -z ${CFG[$item.tag]:-}${CFG[$item.asset]:-}${CFG[$item.sha256]:-} ]] || die "$item: tag, asset & sha256 go with github"
+            fi
             ;;
     esac
 }
@@ -915,20 +924,118 @@ sync_brew() {
 
 # --- Flatpak ---
 
-# A Flatpak app for every user (--system), installed or updated from its remote, added first if it is not there: Flathub's
-# address is known, another's comes from url.
-sync_flatpak() {
-    local item=flatpak.$1 app remote url
-    app=$(get "$item" app) remote=$(get "$item" remote flathub) url=$(get "$item" url)
-    command -v flatpak > /dev/null || die "flatpak is not installed"
+# The remote an app comes from, or a bundle's runtime, added if it is not there: Flathub's address is known, another's
+# comes from url.
+flatpak_remote() {
+    local item=$1 remote url
+    remote=$(get "$item" remote flathub) url=$(get "$item" url)
     [[ -n $url || $remote != flathub ]] || url=https://dl.flathub.org/repo/flathub.flatpakrepo
     if ! flatpak remotes --system --columns=name | grep -qxF "$remote"; then
         [[ -n $url ]] || die "$item: there is no remote $remote, & no url to add it from"
         flatpak remote-add --system --if-not-exists "$remote" "$url" >&2 || die "$item: cannot add the remote $remote"
     fi
-    flatpak install --system --noninteractive --or-update "$remote" "$app" >&2 || die "$item: cannot install $app"
+}
+
+# A Flatpak app for every user (--system), installed or updated from its remote, or from a bundle on a GitHub release.
+sync_flatpak() {
+    local item=flatpak.$1
+    command -v flatpak > /dev/null || die "flatpak is not installed"
+    flatpak_remote "$item"
+    if [[ -n $(get "$item" github) ]]; then
+        sync_flatpak_bundle "$1"
+        return
+    fi
+    flatpak install --system --noninteractive --or-update "$(get "$item" remote flathub)" "$(get "$item" app)" >&2 ||
+        die "$item: cannot install $(get "$item" app)"
     log "$item: up to date"
 }
+
+# Only https, after a redirect too. download URL OUT [CURL-OPTION...]
+download() {
+    local url=$1 out=$2
+    shift 2
+    curl -fsSL --proto =https --proto-redir =https --retry 3 --connect-timeout 30 "$@" -o "$out" "$url"
+}
+
+# GitHub's API, with GITHUB_TOKEN, if set, for its higher rate limit. The token goes on stdin, not the command line, &
+# to the API alone. github_api PATH OUT
+github_api() {
+    local h=(-H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+    if [[ -n ${GITHUB:-} ]]; then
+        printf 'Authorization: Bearer %s\n' "$GITHUB" | download "https://api.github.com/$1" "$2" "${h[@]}" -H @-
+    else
+        download "https://api.github.com/$1" "$2" "${h[@]}"
+    fi
+}
+
+# The sha256 a checksum file gives for ASSET: a line `HASH  ASSET` (sha256sum's), or a lone HASH in ASSET.sha256.
+# sum_for FILE ASSET FILE-NAME
+sum_for() {
+    local h f
+    while read -r h f _ || [[ -n $h ]]; do
+        h=${h%$'\r'} f=${f%$'\r'}
+        h=${h,,} f=${f#\*} f=${f#./}
+        [[ $h =~ ^[0-9a-f]{64}$ ]] || continue
+        if [[ $f == "$2" || (-z $f && $3 == "$2".sha256*) ]]; then
+            echo "$h"
+            return
+        fi
+    done < "$1"
+}
+
+# A single-file bundle from a GitHub release, the latest or the one tagged `tag`. Downloaded only when the release's
+# asset is not the one installed last (kept in STATE/flatpak/NAME), & installed only if it matches every checksum there
+# is for it: `sha256`, the release's checksum files & GitHub's own digest of the asset, at least one. flatpak alone
+# reads it; its runtime comes from the remote.
+sync_flatpak_bundle() (
+    local item=flatpak.$1 app repo tag rel glob pin arch tmp n id url digest name="" state got w
+    local -a want=()
+    app=$(get "$item" app) repo=$(get "$item" github) tag=$(get "$item" tag)
+    glob=$(get "$item" asset '*.flatpak') pin=$(get "$item" sha256)
+    arch=$(flatpak --default-arch) || die "$item: cannot tell flatpak's architecture"
+    glob=${glob//\{arch\}/$arch}
+    mkdir -p "$STATE/flatpak"
+    tmp=$(mktemp -d "$STATE/fetch.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    rel=latest
+    [[ -z $tag ]] || rel=tags/$tag
+    github_api "repos/$repo/releases/$rel" "$tmp/release" ||
+        die "$item: cannot read $repo's ${tag:-latest} release"
+    tag=$(jq -r '.tag_name // empty' "$tmp/release") || die "$item: cannot read $repo's release"
+    while IFS=$'\t' read -r n id url digest; do
+        # shellcheck disable=SC2053 # asset is a pattern
+        [[ $n == $glob ]] || continue
+        [[ -z $name ]] || die "$item: more than one asset of $repo $tag matches '$glob': set asset to pick one"
+        name=$n state="$app $tag $n $id ${pin,,}"
+        want=()
+        [[ -z $pin ]] || want+=("${pin,,} sha256")
+        [[ $digest != sha256:* ]] || want+=("${digest#sha256:} GitHub's digest of it")
+    done < <(jq -r '.assets[]? | [.name, (.id | tostring), .browser_download_url, (.digest // "")] | @tsv' "$tmp/release")
+    [[ -n $name ]] || die "$item: no asset of $repo $tag matches '$glob'"
+    # with the commit installed, so that an update from elsewhere, such as the bundle's own origin, is put back
+    if [[ -f $STATE/flatpak/$1 && $(< "$STATE/flatpak/$1") == "$state $(flatpak info --system --show-commit "$app" 2> /dev/null)" ]]; then
+        log "$item: up to date ($tag)"
+        return
+    fi
+    while IFS=$'\t' read -r n url; do
+        download "$url" "$tmp/sums" --max-filesize 1048576 || die "$item: cannot download $n"
+        got=$(sum_for "$tmp/sums" "$name" "$n")
+        [[ -z $got ]] || want+=("$got $n")
+    done < <(jq -r --arg a "$name" '.assets[]? | select((.name | test("(sha256sums?|checksums?)(\\.txt)?$"; "i"))
+        or .name == $a + ".sha256" or .name == $a + ".sha256sum") | [.name, .browser_download_url] | @tsv' "$tmp/release")
+    ((${#want[@]})) || die "$item: $repo $tag has no checksum for $name: set sha256"
+    url=$(jq -r --arg a "$name" '.assets[] | select(.name == $a) | .browser_download_url' "$tmp/release")
+    download "$url" "$tmp/bundle.flatpak" || die "$item: cannot download $name"
+    got=$(sha < "$tmp/bundle.flatpak")
+    for w in "${want[@]}"; do
+        [[ ${w%% *} == "$got" ]] || die "$item: $name does not match ${w#* }: not installed"
+    done
+    # --reinstall: also when this commit is there already, or came from another remote
+    flatpak install --system --noninteractive --reinstall --bundle "$tmp/bundle.flatpak" >&2 || die "$item: cannot install $name"
+    got=$(flatpak info --system --show-commit "$app" 2> /dev/null) || die "$item: $name did not install $app"
+    echo "$state $got" > "$STATE/flatpak/$1"
+    log "$item: $tag installed"
+)
 
 sync_item() {
     case ${1%%.*} in
@@ -954,7 +1061,12 @@ status_item() {
             state=${state:0:12}
             ;;
         brew) state="see: brew bundle check --file=$(get "$item" file)" ;;
-        flatpak) state=$(flatpak info --system --show-commit "$(get "$item" app)" 2> /dev/null || true) state=${state:0:12} ;;
+        flatpak)
+            state=$(flatpak info --system --show-commit "$(get "$item" app)" 2> /dev/null || true) state=${state:0:12}
+            if [[ -n $state && -n $(get "$item" github) && -f $STATE/flatpak/${item#*.} ]]; then
+                state="$(cut -d' ' -f2 "$STATE/flatpak/${item#*.}"), $state"
+            fi
+            ;;
         sysext) if [[ $(get "$item" kernel) == true ]]; then
             status_kernels "$item"
             return
@@ -1057,6 +1169,13 @@ main() {
     [[ $# == 0 ]] || shift
     if [[ -z ${REGISTRY_AUTH_FILE:-} && -n ${CREDENTIALS_DIRECTORY:-} && -r $CREDENTIALS_DIRECTORY/stowah.registry ]]; then
         export REGISTRY_AUTH_FILE=$CREDENTIALS_DIRECTORY/stowah.registry
+    fi
+    # Kept from what stowah runs, which may be a user's (a Brewfile, a container): the API alone gets it
+    GITHUB=${GITHUB_TOKEN:-}
+    export -n GITHUB
+    unset GITHUB_TOKEN
+    if [[ -z $GITHUB && -n ${CREDENTIALS_DIRECTORY:-} && -r $CREDENTIALS_DIRECTORY/stowah.github ]]; then
+        GITHUB=$(< "$CREDENTIALS_DIRECTORY/stowah.github")
     fi
     case $command in
         sync | fetch | embed | status | check | rollback) ;;

@@ -9,7 +9,7 @@ For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and soft
 | `confext` | skopeo, from any OCI registry, public or private | `/var/lib/confexts`, merged into `/etc` |
 | `sysext` | the same, or systemd-sysupdate | `/var/lib/extensions`, merged into `/usr` |
 | `brew` | Homebrew, from a Brewfile | Homebrew's prefix |
-| `flatpak` | Flatpak, from Flathub or another remote | every user's apps (`--system`) |
+| `flatpak` | Flatpak, from Flathub or another remote, or a bundle on a GitHub release | every user's apps (`--system`) |
 
 ## Use
 
@@ -51,7 +51,8 @@ waits for the next run.
 
 ## Install
 
-Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podman, Homebrew or Flatpak if you list those kinds.
+Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podman, Homebrew or Flatpak if you list those kinds,
+and curl for Flatpak bundles from GitHub.
 On Fedora, `systemd-dissect` is in `systemd-container`.
 
 Take `stowah` and its units from a [release](https://github.com/defrostediceman/stowah/releases), or run `just install`.
@@ -78,9 +79,51 @@ strings without escapes, `true` and `false`. Anything else is an error, and so i
 | `app` | flatpak | The application ID, such as `org.gnome.DiskUtility`. Each sync installs it or updates it |
 | `remote` | flatpak | The remote it comes from, `flathub` by default, which is added if it is not there |
 | `url` | flatpak | The `.flatpakrepo` address to add another remote from |
+| `github` | flatpak | `owner/repo`: install a bundle from its releases instead. See [Flatpak bundles from GitHub](#flatpak-bundles-from-github) |
+| `tag` | flatpak | With `github`, the release to take, rather than the latest |
+| `asset` | flatpak | With `github`, the pattern that picks the bundle among the release's files, `*.flatpak` by default; `{arch}` is the machine's Flatpak architecture (no other braces) |
+| `sha256` | flatpak | With `github`, the bundle's sha256 |
 
 A container for a user other than root needs that user to have a session or lingering (`loginctl enable-linger`).
 Container images are checked by the machine's own `/etc/containers/policy.json`.
+
+## Flatpak bundles from GitHub
+
+Some apps are not on any remote, only a `.flatpak` file on a project's GitHub releases:
+
+```toml
+[flatpak.someapp]
+app = "org.example.App"
+github = "owner/repo"
+asset = "*.{arch}.flatpak"
+```
+
+Each sync asks GitHub's API for the latest release (`/releases/latest`, which skips pre-releases), or the one `tag` names,
+and picks the single file that `asset` matches: more than one, or none, fails the item. It is downloaded only when that
+file is not the one installed last, which `/var/lib/stowah/flatpak/NAME` keeps (release, file, GitHub's id for it and
+the commit installed), or `app` is no longer at that commit. So the timer asks the API once a run, and downloads a bundle once a release.
+
+The bundle is installed only if it matches every checksum there is for it, and there must be one:
+
+- `sha256` in the config;
+- a checksum file on the same release, `SHA256SUMS`, `checksums.txt` and the like (`HASH  FILE` lines), or `FILE.sha256`;
+- GitHub's own sha256 of the file, which its API gives for files uploaded since mid-2025.
+
+The last two come from the same release as the file, so they catch a broken or swapped download, not a release someone
+replaced: only `sha256` pins the bundle itself.
+
+Nothing in the download is run: flatpak alone reads it (`flatpak install --system --noninteractive --reinstall --bundle`).
+Its runtime comes from a remote that has it: `remote`, Flathub unless set, is added first if it is not there. A bundle
+may also name a remote of its own for its runtime, which flatpak adds, and an origin it is updated from: a `flatpak
+update` from that origin is put back to the checked bundle at the next sync. It is downloaded over
+https only, redirects included, into a directory under `/var/lib/stowah` that is removed after.
+
+The API allows 60 requests an hour without a login. With more items or machines behind one address, give it a token,
+read-only and expiring: `GITHUB_TOKEN` in stowah's environment, or a credential `stowah.service` imports, sealed as for a
+[private registry](#private-registries) with `--name=stowah.github` into `/etc/credstore.encrypted/stowah.github`. It goes
+to the API alone, not to downloads.
+
+As with apps from a remote, taking an item out of the config leaves the app installed: `flatpak uninstall --system APP`.
 
 ## Extensions
 
