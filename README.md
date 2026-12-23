@@ -14,7 +14,7 @@ For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and soft
 ## Use
 
 ```toml
-# /etc/stowah.toml
+# /etc/stowah/config.toml
 [container.web]
 image = "docker.io/library/nginx:stable"
 user = "core"
@@ -45,6 +45,10 @@ stowah fetch --kernel K         # put kernel-bound sysexts in place for kernel K
 
 `stowah.timer` runs `stowah sync` daily. One item failing does not stop the others, and the run then exits 1.
 
+`stowah sync` does confexts first, then the rest in the order the config lists them. A confext can ship the config
+itself: if merging one changes it, the rest of the run is done as the new config says. A confext the new config adds
+waits for the next run.
+
 ## Install
 
 Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podman, Homebrew or Flatpak if you list those kinds.
@@ -56,7 +60,8 @@ in place after an OS update.
 
 ## Config
 
-`/etc/stowah.toml`, or else `/usr/lib/stowah/stowah.toml`. It is TOML, but only `[kind.name]` tables holding one-line
+`/etc/stowah/config.toml`, or else `/usr/lib/stowah/stowah.toml`. `/etc/stowah.toml`, the old place, is still read when
+`/etc/stowah/config.toml` is not there, and stowah says so. It is TOML, but only `[kind.name]` tables holding one-line
 strings without escapes, `true` and `false`. Anything else is an error, and so is a setting stowah does not know.
 
 | Setting | Kinds | |

@@ -84,14 +84,14 @@ stop() {
     done
 }
 etc() { cat /etc/net.txt 2> /dev/null || echo none; }
-mkdir -p /etc/systemd/confext.conf.d
+mkdir -p /etc/systemd/confext.conf.d /etc/stowah
 printf '[ConfExt]\nMutable=yes\n' > /etc/systemd/confext.conf.d/60-mutable.conf # as the README says
 
 {
     item confext net
     echo 'check = "cp /etc/net.txt /run/loaded; ! grep -q broken /etc/net.txt"'
     item sysext tool
-} > /etc/stowah.toml
+} > /etc/stowah/config.toml
 publish confext net one
 publish sysext tool t1
 ok "installs both" 0 "$(run sync)"
@@ -129,7 +129,7 @@ ok "read-only /etc goes back" "1 three" "$(SYSTEMD_CONFEXT_MUTABLE_MODE=no run s
 )"
 ok "keeps only what it needs" yes "$([[ $(find /var/lib/stowah/confext/net -name '*.raw' | wc -l) -le 2 ]] && echo yes)"
 ok "leaves nothing behind" 0 "$(find /var/lib/stowah \( -name 'fetch.*' -o -name 'mnt.*' -o -name '*new' \) | wc -l)"
-item sysext mine >> /etc/stowah.toml
+item sysext mine >> /etc/stowah/config.toml
 publish sysext mine m
 echo x > /var/lib/extensions/mine.raw
 ok "someone else's image is left alone" "1 x" "$(run sync sysext.mine) $(cat /var/lib/extensions/mine.raw)"
@@ -149,7 +149,7 @@ ok "a bad neighbour fails the run" 1 "$(run sync sysext.tool)"
 rm /var/lib/extensions/junk.raw
 ok "and condemns nothing" "0 t2" "$(run sync) $(cat /usr/share/tool.txt)"
 
-sed -i 's/^check = .*/check = "sleep 60"/' /etc/stowah.toml
+sed -i 's/^check = .*/check = "sleep 60"/' /etc/stowah/config.toml
 publish confext net slow
 setsid stowah sync confext.net > /dev/null 2>&1 &
 for _ in {1..100}; do
@@ -175,14 +175,14 @@ wait $! 2> /dev/null
 rm -rf /run/confexts
 systemd-confext refresh > /dev/null 2>&1 # what a reboot does
 ok "killed on trial, then rebooted: the old one" five "$(etc)"
-sed -i 's/^check = .*/check = "true"/' /etc/stowah.toml
+sed -i 's/^check = .*/check = "true"/' /etc/stowah/config.toml
 ok "then installs it" "0 slow" "$(run sync) $(etc)"
 
 rm $confext
-sed -i 's/^check = .*/check = "false"/' /etc/stowah.toml
+sed -i 's/^check = .*/check = "false"/' /etc/stowah/config.toml
 run sync > /dev/null
 ok "a failing check never deletes the only copy" yes "$([[ -s $(echo $state/*/net.raw | cut -d' ' -f1) ]] && echo yes)"
-sed -i 's/^check = .*/check = "true"/' /etc/stowah.toml
+sed -i 's/^check = .*/check = "true"/' /etc/stowah/config.toml
 ok "naming a rejected item tries it again" "0 slow" "$(run sync confext.net) $(etc)"
 
 cp bad.pub /var/lib/keys/good.pub
@@ -197,7 +197,7 @@ ok "still leaves nothing behind" 0 "$(find /var/lib/stowah /run/confexts /run/ex
 mkdir -p /etc/verity.d
 printf '[ConfExt]\nImagePolicy=root=signed+absent\n' > /etc/systemd/confext.conf.d/70-signed.conf
 rm -f $confext
-item confext sig > /etc/stowah.toml
+item confext sig > /etc/stowah/config.toml
 sig() { cat /etc/sig.txt 2> /dev/null || echo none; }
 publish_signed sig one trusted
 ok "an image signed for a trusted certificate merges" "0 one" "$(run sync) $(sig)"
@@ -232,7 +232,7 @@ publish_kernel() {
     skopeo --insecure-policy --registries.d rd copy -q --sign-by-sigstore-private-key good.private \
         --sign-passphrase-file pw "docker://$reg/drv:$1" "docker://$reg/drv:$1" || exit 1
 }
-printf '[sysext.drv]\nimage = "%s/drv:{kernel}"\nkey = "/var/lib/keys/good.pub"\nkernel = true\n' $reg > /etc/stowah.toml
+printf '[sysext.drv]\nimage = "%s/drv:{kernel}"\nkey = "/var/lib/keys/good.pub"\nkernel = true\n' $reg > /etc/stowah/config.toml
 drv() { cat /usr/share/drv.txt 2> /dev/null || echo none; }
 merged() { systemd-sysext status --json=short | jq -r '[.[] | .extensions | arrays | .[]] | join(" ")'; }
 publish_kernel "$k" running

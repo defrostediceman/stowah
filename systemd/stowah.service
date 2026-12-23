@@ -3,6 +3,7 @@ Description=Fetch & apply what stowah's config lists
 Documentation=https://github.com/defrostediceman/stowah
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=|/etc/stowah/config.toml
 ConditionPathExists=|/etc/stowah.toml
 ConditionPathExists=|/usr/lib/stowah/stowah.toml
 

@@ -15,10 +15,10 @@ ok() { if [[ $2 == "$3" ]]; then pass=$((pass + 1)); else
 fi; }
 fake() { printf '#!/usr/bin/env bash\necho "%s $*" >> "$LOG"\n%s\n' "$1" "$2" > "$tmp/bin/$1" && chmod +x "$tmp/bin/$1"; }
 fresh() {
-    rm -rf "$tmp/root" && mkdir -p "$tmp/root/etc" && : > "$LOG"
+    rm -rf "$tmp/root" && mkdir -p "$tmp/root/etc/stowah" && : > "$LOG"
     export STOWAH_ROOT="$tmp/root"
 }
-config() { cat > "$tmp/root/etc/stowah.toml"; }
+config() { cat > "$tmp/root/etc/stowah/config.toml"; }
 # the boot loader's kernels: none unless ESP is set, each UKI there a file holding its kernel's version
 fake bootctl 'case $1 in --print-esp-path) [[ -n ${ESP:-} ]] && echo "$ESP" || exit 1 ;; kernel-inspect) echo "    Version: $(< "$2")" ;; *) exit 1 ;; esac'
 run() {
@@ -108,7 +108,7 @@ ok "unchanged removes nothing" 0 "$(did 'podman rmi')"
 fake systemctl :
 fresh
 web
-echo 'unit = "web.service"' >> "$tmp/root/etc/stowah.toml"
+echo 'unit = "web.service"' >> "$tmp/root/etc/stowah/config.toml"
 echo old > "$tmp/root/id"
 run sync > /dev/null
 ok "restarts its unit, then removes the old copy" "systemctl --user restart web.service podman rmi old" "$(grep -E '^(systemctl|podman rmi)' "$LOG" | xargs)"
@@ -164,7 +164,7 @@ ok "flatpak: a failed install fails" 1 "$(REMOTES=flathub FLATPAK_RC=1 run sync)
 printf '[flatpak.x]\napp = "org.example.X"\nremote = "mine"\n' | config
 ok "flatpak: another remote that is not there, without url: fails" 1 "$(run sync)"
 for bad in 'app = "DiskUtility"' 'app = "org.gnome"' 'app = "org.gnome.Disk Utility"' 'app = "o.g.D"\nremote = "a b"' 'app = "o.g.D"\nurl = "http://x"'; do
-    printf "[flatpak.x]\n$bad\n" > "$tmp/c.toml"
+    printf '[flatpak.x]\n%b\n' "$bad" > "$tmp/c.toml"
     ok "flatpak refused: $bad" 1 "$(run check -c "$tmp/c.toml")"
 done
 
@@ -174,7 +174,7 @@ fresh
 echo 'brew "jq"' > "$tmp/Brewfile"
 printf '[brew.b]\nfile = "%s"\nuser = "%s"\n' "$tmp/Brewfile" "$ME" | config
 ok "brew bundle" "0 1 0" "$(run sync) $(did "brew bundle install --file=$tmp/Brewfile") $(did 'brew upgrade')"
-echo 'upgrade = true' >> "$tmp/root/etc/stowah.toml"
+echo 'upgrade = true' >> "$tmp/root/etc/stowah/config.toml"
 run sync > /dev/null
 ok "brew upgrade" 1 "$(did 'brew upgrade')"
 ok "brew fails" 1 "$(BREW_RC=1 run sync)"
@@ -189,7 +189,7 @@ ok "sysupdate" "0 1 1" "$(run sync) $(did 'sysupdate --component=t update') $(di
 : > "$LOG"
 ok "a failed update still merges what is there" "1 1" "$(UP_RC=1 run sync) $(did 'systemd-sysext refresh')"
 ok "left out of the merge fails" 1 "$(MERGED=other run sync)"
-echo 'check = "sleep 5 & echo $! > $STOWAH_ROOT/pid"' >> "$tmp/root/etc/stowah.toml"
+echo 'check = "sleep 5 & echo $! > $STOWAH_ROOT/pid"' >> "$tmp/root/etc/stowah/config.toml"
 ok "what a check leaves running does not block the next run" "0 0" "$(run sync) $(run sync)"
 kill "$(< "$tmp/root/pid")"
 ok "a failed merge fails" 1 "$(EXT_RC=1 run sync)"
@@ -427,7 +427,7 @@ ok "refused under the image policy: nothing put in place" "1 no" "$(DISSECT_RC=1
 : > "$LOG"
 ok "fetch for the running kernel is sync" "0 1" "$(NEW=2 run fetch --kernel 1.0-1.x86_64 sysext.nvidia) $(did 'systemd-sysext refresh')"
 ok "fetch is for kernel-bound sysexts only" 1 "$(
-    printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah.toml"
+    printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah/config.toml"
     run fetch --kernel 2.0-1.x86_64 sysext.f
 )"
 ok "--kernel is for fetch only" 1 "$(run sync --kernel 2.0-1.x86_64)"
@@ -448,7 +448,7 @@ ok "with the boot loader's kernels: theirs stay & the rest go" "0 no yes yes" "$
 # a running kernel that cannot be one (Debian's '+') stops only the kernel-bound items
 fresh
 nv
-printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah.toml"
+printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah/config.toml"
 ok "uname with '+': check & status work" "0 0" "$(UNAME=6.12.48+deb13-amd64 run check) $(UNAME=6.12.48+deb13-amd64 run status)"
 ok "sync: the kernel-bound item fails, said, the other is synced" "1 1 1" "$(UNAME=6.12.48+deb13-amd64 MERGED=f run sync) $(grep -c "'6.12.48+deb13-amd64' cannot be a kernel-bound sysext's kernel" "$tmp/out") $(grep -c 'sysext.f: now' "$tmp/out")"
 ok "fetch for such a kernel is refused" 1 "$(run fetch --kernel 6.12.48+deb13-amd64)"
@@ -532,6 +532,46 @@ ok "a refused fetch, then one put in place: nvidia-tools' versions stay" "1 0 ye
 d=$(echo "inspect --raw docker://ghcr.io/a/nvidia:1.0-1.x86_64 held" | sha256sum | cut -d' ' -f1)
 echo "$d" >> "$state/nvidia-1.0-1.x86_64/rejected"
 ok "held back, & what is kept could not be checked: fails" "1 1" "$(NEW=held UNSHARE_RC=1 run sync) $(grep -c 'holding back' "$tmp/out")"
+
+# --- the config's place, & a confext that ships it ---
+fresh
+fake flatpak 'case $1 in remotes) echo flathub ;; esac'
+printf '[flatpak.a]\napp = "org.example.A"\n' > "$tmp/root/etc/stowah.toml"
+ok "the old /etc/stowah.toml is read, & said" "0 1 1" "$(run sync) $(did 'flatpak install .* org.example.A') $(grep -c 'the old place' "$tmp/out")"
+printf '[flatpak.b]\napp = "org.example.B"\n' | config
+: > "$LOG"
+ok "/etc/stowah/config.toml comes first" "0 1 0" "$(run sync) $(did 'flatpak install .* org.example.B') $(did 'flatpak install .* org.example.A')"
+rm "$tmp/root/etc/stowah.toml"
+# merging the confext's new version adds an item to the config: done in the same run
+fake skopeo 'if [[ $1 == inspect ]]; then echo "manifest ${NEW:-}"; exit; fi
+for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && : > "$d/ab"; }; done'
+fake systemd-dissect 'm=${*: -1}; [[ $1 != --umount ]] || { rm -rf "${m:?}/etc" "${m:?}/usr"; exit; }
+[[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr" "$m/etc/extension-release.d" && echo ID=_any > "$m/etc/extension-release.d/extension-release.host"; }'
+fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah/config.toml
+[[ $1 != refresh ]] || grep -q flatpak.c "$c" || printf "[flatpak.c]\napp = \"org.example.C\"\n" >> "$c"
+[[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
+{
+    printf '[flatpak.b]\napp = "org.example.B"\n'
+    printf '[confext.host]\nimage = "ghcr.io/a/host:1"\nkey = "%s"\n' "$tmp/k.pub"
+} | config
+: > "$LOG"
+ok "a confext that changes the config: the new item is done in the same run" "0 1 1 1" "$(run sync) $(grep -c 'confext.host: now' "$tmp/out") $(grep -c 'config.toml changed: reading it again' "$tmp/out") $(did 'flatpak install .* org.example.C')"
+ok "& the confext before the flatpak listed above it" "confext.host flatpak.b" "$(grep -oE '(confext.host: now|flatpak.b: up to date)' "$tmp/out" | cut -d: -f1 | paste -sd ' ')"
+: > "$LOG"
+ok "the next run reads it once" "0 0 1" "$(run sync) $(grep -c 'reading it again' "$tmp/out") $(did 'flatpak install .* org.example.C')"
+# at the old place, that file is the one watched
+fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah.toml
+[[ $1 != refresh ]] || grep -q flatpak.d "$c" || printf "[flatpak.d]\napp = \"org.example.D\"\n" >> "$c"
+[[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
+mv "$tmp/root/etc/stowah/config.toml" "$tmp/root/etc/stowah.toml"
+: > "$LOG"
+ok "at the old place: the new item is done in the same run" "0 1" "$(NEW=1 run sync) $(did 'flatpak install .* org.example.D')"
+mv "$tmp/root/etc/stowah.toml" "$tmp/root/etc/stowah/config.toml"
+fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah/config.toml
+[[ $1 != refresh ]] || echo "[nope.x]" >> "$c"
+[[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
+: > "$LOG"
+ok "one that breaks the config: fails, the rest done as before" "1 1 1" "$(NEW=2 run sync) $(grep -c 'is not valid now' "$tmp/out") $(did 'flatpak install .* org.example.C')"
 
 echo "unit: $pass passed, $fail failed"
 [[ $fail == 0 ]]
