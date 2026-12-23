@@ -1154,9 +1154,6 @@ as_service() {
 default_config() {
     if [[ -e $ROOT/etc/stowah/config.toml ]]; then
         echo "$ROOT/etc/stowah/config.toml"
-    elif [[ -e $ROOT/etc/stowah.toml ]]; then
-        log "reading $ROOT/etc/stowah.toml, the old place: move it to /etc/stowah/config.toml"
-        echo "$ROOT/etc/stowah.toml"
     else
         echo "$ROOT/usr/lib/stowah/stowah.toml"
     fi

@@ -61,8 +61,7 @@ in place after an OS update.
 
 ## Config
 
-`/etc/stowah/config.toml`, or else `/usr/lib/stowah/stowah.toml`. `/etc/stowah.toml`, the old place, is still read when
-`/etc/stowah/config.toml` is not there, and stowah says so. It is TOML, but only `[kind.name]` tables holding one-line
+`/etc/stowah/config.toml`, or else `/usr/lib/stowah/stowah.toml`. It is TOML, but only `[kind.name]` tables holding one-line
 strings without escapes, `true` and `false`. Anything else is an error, and so is a setting stowah does not know.
 
 | Setting | Kinds | |
@@ -252,6 +251,10 @@ only read packages, & that expires. `REGISTRY_AUTH_FILE` set in the service's en
 Only the service has that login. So a plain `stowah sync`, by anyone, starts `stowah.service` & shows its log; with
 items or `-c` it runs where it is, as do `fetch` & `rollback`, which need root (`run0 stowah ...`).
 It is not passed to other users' Podman, which uses that user's own login.
+
+## Upgrading
+
+The old config place, `/etc/stowah.toml`, is no longer read: move it to `/etc/stowah/config.toml`.
 
 ## Development
 
