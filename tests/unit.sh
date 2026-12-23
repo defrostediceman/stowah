@@ -611,10 +611,7 @@ ok "held back, & what is kept could not be checked: fails" "1 1" "$(NEW=held UNS
 fresh
 fake flatpak 'case $1 in remotes) echo flathub ;; esac'
 printf '[flatpak.a]\napp = "org.example.A"\n' > "$tmp/root/etc/stowah.toml"
-ok "the old /etc/stowah.toml is read, & said" "0 1 1" "$(run sync) $(did 'flatpak install .* org.example.A') $(grep -c 'the old place' "$tmp/out")"
-printf '[flatpak.b]\napp = "org.example.B"\n' | config
-: > "$LOG"
-ok "/etc/stowah/config.toml comes first" "0 1 0" "$(run sync) $(did 'flatpak install .* org.example.B') $(did 'flatpak install .* org.example.A')"
+ok "/etc/stowah.toml alone is not read: as with no config" "1 0 1" "$(run sync) $(did 'flatpak install') $(grep -c 'cannot read config .*/usr/lib/stowah/stowah.toml' "$tmp/out")"
 rm "$tmp/root/etc/stowah.toml"
 # merging the confext's new version adds an item to the config: done in the same run
 fake skopeo 'if [[ $1 == inspect ]]; then echo "manifest ${NEW:-}"; exit; fi
@@ -633,14 +630,18 @@ ok "a confext that changes the config: the new item is done in the same run" "0 
 ok "& the confext before the flatpak listed above it" "confext.host flatpak.b" "$(grep -oE '(confext.host: now|flatpak.b: up to date)' "$tmp/out" | cut -d: -f1 | paste -sd ' ')"
 : > "$LOG"
 ok "the next run reads it once" "0 0 1" "$(run sync) $(grep -c 'reading it again' "$tmp/out") $(did 'flatpak install .* org.example.C')"
-# at the old place, that file is the one watched
-fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah.toml
-[[ $1 != refresh ]] || grep -q flatpak.d "$c" || printf "[flatpak.d]\napp = \"org.example.D\"\n" >> "$c"
+# a confext that puts /etc/stowah/config.toml in place, where only /usr/lib's was: that file is read in the same run
+fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah/config.toml
+[[ $1 != refresh ]] || [[ -e $c ]] || printf "[flatpak.e]\napp = \"org.example.E\"\n" > "$c"
 [[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
-mv "$tmp/root/etc/stowah/config.toml" "$tmp/root/etc/stowah.toml"
+saved=$(< "$tmp/root/etc/stowah/config.toml")
+mkdir -p "$tmp/root/usr/lib/stowah"
+printf '[confext.host]\nimage = "ghcr.io/a/host:1"\nkey = "%s"\n' "$tmp/k.pub" > "$tmp/root/usr/lib/stowah/stowah.toml"
+rm "$tmp/root/etc/stowah/config.toml"
 : > "$LOG"
-ok "at the old place: the new item is done in the same run" "0 1" "$(NEW=1 run sync) $(did 'flatpak install .* org.example.D')"
-mv "$tmp/root/etc/stowah.toml" "$tmp/root/etc/stowah/config.toml"
+ok "a confext that ships /etc/stowah/config.toml: read in the same run" "0 1 1" "$(NEW=3 run sync) $(grep -c 'config.toml changed: reading it again' "$tmp/out") $(did 'flatpak install .* org.example.E')"
+rm -r "$tmp/root/usr/lib/stowah"
+printf '%s\n' "$saved" | config
 fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah/config.toml
 [[ $1 != refresh ]] || echo "[nope.x]" >> "$c"
 [[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
