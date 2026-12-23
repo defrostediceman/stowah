@@ -147,7 +147,7 @@ An extension can replace any file in `/etc` or `/usr`, so a new version is kept 
   only the certificates in `/usr/lib/verity.d`, so only those count: one in `/etc/verity.d` or `/run/verity.d` would let
   the image merge now but not at the next boot;
 - on a machine with SELinux, every file in it has a label this machine's policy knows. Without labels a confext can
-  block every login; a label it does not know means an image built for a newer base: update the machine first;
+  block every login; a label it does not know (built for a newer base) is refused the same way;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
 - `/etc` is still writable, if it was before;
 - `check` succeeds within five minutes.
