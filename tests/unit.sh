@@ -168,6 +168,80 @@ for bad in 'app = "DiskUtility"' 'app = "org.gnome"' 'app = "org.gnome.Disk Util
     ok "flatpak refused: $bad" 1 "$(run check -c "$tmp/c.toml")"
 done
 
+# --- Flatpak bundles from GitHub releases ---
+# curl serves $WWW/HOST/PATH; flatpak "installs" a bundle by noting it in $STOWAH_ROOT/installed
+fake curl 'out=/dev/stdout; while [[ $# -gt 0 ]]; do case $1 in -o) out=$2 && shift ;; @-) cat > "$WWW/header" ;; https://*) u=$1 ;; esac; shift; done
+f=$WWW/${u#https://}; [[ -f $f ]] || exit 22; cat "$f" > "$out"'
+fake flatpak 'case $1 in remotes) echo flathub ;; --default-arch) echo x86_64 ;; info) cat "$STOWAH_ROOT/installed" 2> /dev/null ;;
+install) [[ -z ${FLATPAK_RC:-} ]] || exit "$FLATPAK_RC"; [[ $* != *--bundle* ]] || cp "${@: -1}" "$STOWAH_ROOT/installed" ;; esac'
+export WWW=$tmp/www
+d=github.com/o/r/releases/download
+api=$WWW/api.github.com/repos/o/r/releases
+# release TAG ID DIGEST [EXTRA-ASSET-NAME...]: a release whose assets are an x86_64 & an aarch64 bundle, & any others
+release() {
+    local tag=$1 id=$2 digest=$3 a assets
+    shift 3
+    mkdir -p "$api/tags" "$WWW/$d/$tag"
+    echo "bundle $tag" > "$WWW/$d/$tag/app.x86_64.flatpak"
+    echo "arm $tag" > "$WWW/$d/$tag/app.aarch64.flatpak"
+    assets=$(printf '{"name":"app.x86_64.flatpak","id":%s,"browser_download_url":"https://%s/%s/app.x86_64.flatpak","digest":%s}' "$id" "$d" "$tag" "$digest")
+    assets+=$(printf ',{"name":"app.aarch64.flatpak","id":9,"browser_download_url":"https://%s/%s/app.aarch64.flatpak"}' "$d" "$tag")
+    for a; do assets+=$(printf ',{"name":"%s","id":8,"browser_download_url":"https://%s/%s/%s"}' "$a" "$d" "$tag" "$a"); done
+    printf '{"tag_name":"%s","assets":[%s]}' "$tag" "$assets" | tee "$api/latest" > "$api/tags/$tag"
+}
+sum() { sha256sum "$WWW/$d/$1/app.x86_64.flatpak" | cut -d' ' -f1; }
+app() { printf '[flatpak.app]\napp = "org.example.App"\ngithub = "o/r"\nasset = "app.{arch}.flatpak"\n%b' "${1:-}" | config; }
+fresh
+rm -rf "$WWW" && mkdir -p "$WWW"
+release v1 1 null
+printf '%s  app.x86_64.flatpak\n%s  app.aarch64.flatpak\n' "$(sum v1)" "$(printf %064d 0)" > "$WWW/$d/v1/SHA256SUMS"
+release v1 1 null SHA256SUMS
+app
+ok "bundle: the latest release's, checked against SHA256SUMS & installed" "0 1 bundle v1" "$(run sync) $(did 'flatpak install --system --noninteractive --reinstall --bundle') $(cat "$tmp/root/installed")"
+ok "bundle: its release is kept" "org.example.App v1 app.x86_64.flatpak 1  bundle v1" "$(cat "$tmp/root/var/lib/stowah/flatpak/app")"
+ok "bundle: the download is cleaned up" "" "$(find "$tmp/root/var/lib/stowah" -name 'fetch.*')"
+: > "$LOG"
+ok "bundle: the same release again is not downloaded" "0 0 0" "$(run sync) $(did 'curl .*app.x86_64.flatpak') $(did 'flatpak install')"
+rm "$tmp/root/installed"
+ok "bundle: but is if the app is gone" "0 1" "$(run sync) $(did 'flatpak install .*--bundle')"
+echo "updated elsewhere" > "$tmp/root/installed"
+ok "bundle: or at another commit" "0 bundle v1" "$(run sync) $(cat "$tmp/root/installed")"
+: > "$LOG"
+release v2 2 "\"sha256:$(printf 'bundle v2\n' | sha256sum | cut -d' ' -f1)\""
+ok "bundle: a new release, checked against GitHub's digest" "0 1 bundle v2" "$(run sync) $(did 'flatpak install .*--bundle') $(cat "$tmp/root/installed")"
+release v3 3 "\"sha256:$(printf %064d 0)\""
+ok "bundle: a digest that does not match: fails, nothing installed" "1 bundle v2 1" "$(run sync) $(cat "$tmp/root/installed") $(grep -c 'does not match GitHub' "$tmp/out")"
+release v4 4 null app.x86_64.flatpak.sha256
+sum v4 > "$WWW/$d/v4/app.x86_64.flatpak.sha256"
+app "sha256 = \"$(sum v4)\"\n"
+ok "bundle: sha256 & ASSET.sha256 that match" "0 bundle v4" "$(run sync) $(cat "$tmp/root/installed")"
+release v5 5 null checksums.txt
+printf '%s *app.x86_64.flatpak\n' "$(sum v5)" > "$WWW/$d/v5/checksums.txt"
+ok "bundle: a sha256 pin that does not match: fails" "1 bundle v4" "$(run sync) $(cat "$tmp/root/installed")"
+app
+ok "bundle: checksums.txt" "0 bundle v5" "$(run sync) $(cat "$tmp/root/installed")"
+release v6 6 null
+ok "bundle: no checksum at all: fails" "1 bundle v5 1" "$(run sync) $(cat "$tmp/root/installed") $(grep -c 'set sha256' "$tmp/out")"
+app "tag = \"v2\"\n"
+ok "bundle: tag picks that release" "0 bundle v2" "$(run sync) $(cat "$tmp/root/installed")"
+: > "$LOG"
+fake flatpak 'case $1 in remotes) echo flathub ;; --default-arch) echo x86_64 ;; info) cat "$STOWAH_ROOT/installed" 2> /dev/null ;;
+install) [[ -z ${FLATPAK_RC:-} ]] || exit "$FLATPAK_RC"; env | grep -c GITHUB_TOKEN >> "$WWW/env"; [[ $* != *--bundle* ]] || cp "${@: -1}" "$STOWAH_ROOT/installed" ;; esac'
+ok "bundle: GITHUB_TOKEN goes on stdin, to the API alone" "0 0 Authorization: Bearer s3cret 0" "$(rm "$tmp/root/var/lib/stowah/flatpak/app" && GITHUB_TOKEN=s3cret run sync) $(grep -c s3cret "$LOG") $(cat "$WWW/header") $(cat "$WWW/env")"
+ok "bundle: status shows the release" "flatpak.app                      v2, bundle v2" "$(run status > /dev/null && head -1 "$tmp/out")"
+printf '[flatpak.app]\napp = "org.example.App"\ngithub = "o/r"\n' | config
+ok "bundle: an asset pattern matching two: fails" 1 "$(rm "$tmp/root/installed" && run sync)"
+app "tag = \"v9\"\n"
+ok "bundle: a release that is not there: fails" 1 "$(run sync)"
+app "tag = \"v5\"\n"
+rm -f "$tmp/root/var/lib/stowah/flatpak/app"
+ok "bundle: a failed install fails, & is tried again" "1 0 0 bundle v5" "$(FLATPAK_RC=1 run sync) $(find "$tmp/root/var/lib/stowah/flatpak" -type f | wc -l) $(run sync) $(cat "$tmp/root/installed")"
+for bad in 'github = "o"' 'github = "o/r"\nasset = "*.{a,b}.flatpak"' 'github = "o/r/x"' 'github = "o/r"\ntag = "../x"' 'github = "o/r"\nasset = "a/b"' 'github = "o/r"\nsha256 = "abc"' 'tag = "v1"' 'sha256 = "'"$(printf %064d 0)"'"'; do
+    printf '[flatpak.x]\napp = "org.example.X"\n%b\n' "$bad" > "$tmp/c.toml"
+    ok "bundle refused: $bad" 1 "$(run check -c "$tmp/c.toml")"
+done
+unset WWW
+
 # --- Homebrew ---
 fake brew 'case $1 in bundle) exit "${BREW_RC:-0}" ;; esac'
 fresh

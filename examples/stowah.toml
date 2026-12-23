@@ -21,3 +21,14 @@ sysupdate = "tools"
 file = "/usr/share/me/Brewfile"
 user = "core"
 upgrade = true
+
+# A Flatpak app for every user, from Flathub unless `remote` says otherwise.
+[flatpak.disks]
+app = "org.gnome.DiskUtility"
+
+# A Flatpak bundle from a project's GitHub releases, checked against its checksums.
+# `tag` would pin a release; `sha256` the bundle itself. Its runtime comes from Flathub.
+[flatpak.someapp]
+app = "org.example.App"
+github = "owner/repo"
+asset = "*.{arch}.flatpak"
