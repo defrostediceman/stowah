@@ -446,6 +446,9 @@ inspect_extension() (
     # breaks every login.
     if grep -qw selinuxfs /proc/filesystems; then
         bad=$(find "$mnt" -printf '%Z /%P\n' | grep -m1 -E ':unlabeled_t:|^[^:]* ' || true)
+        # A label this machine's policy does not know reads as unlabeled_t: built for a newer image than this one
+        [[ $bad != *:unlabeled_t:* ]] ||
+            die "$kind.$name: ${bad#* } has a SELinux label this machine's policy does not know; it was built for a newer image: update the machine first"
         [[ -z $bad ]] || die "$kind.$name: ${bad#* } has no SELinux label; build the image with labels"
     fi
 )
