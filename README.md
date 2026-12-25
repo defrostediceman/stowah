@@ -1,5 +1,9 @@
 # stowah
 
+[![CI](https://github.com/defrostediceman/stowah/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/defrostediceman/stowah/actions/workflows/ci.yaml)
+[![Release](https://img.shields.io/github/v/release/defrostediceman/stowah)](https://github.com/defrostediceman/stowah/releases)
+[![License](https://img.shields.io/github/license/defrostediceman/stowah)](LICENSE)
+
 One bash script that reads one config file, fetches what it lists, checks it, and puts it where it runs.
 For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and software has to land in `/var`.
 
@@ -257,10 +261,26 @@ It is not passed to other users' Podman, which uses that user's own login.
 
 The old config place, `/etc/stowah.toml`, is no longer read: move it to `/etc/stowah/config.toml`.
 
-## Development
+## Working on stowah
 
-`just ci` runs everything: `lint` (shellcheck & shfmt), `test` (fast, with outside programs faked) and `test-system`
-(real signatures, registry and systemd in a throwaway privileged container, so it needs sudo).
+You need `git`, `podman` and `just`. Everything else runs in containers.
+
+| Command | What it does |
+|---|---|
+| `just hooks` | once, after cloning: runs `just lint` before every commit |
+| `just lint` | finds mistakes in the scripts, the workflow and the links between pages |
+| `just fmt` | puts the scripts and the justfile in the one format |
+| `just test` | the fast tests, with every outside program faked |
+| `just test-system` | the slow ones: real signatures, a registry and systemd. Needs sudo |
+| `just check` | all of the above that a pull request must pass |
+
+- **A test failed?** It prints what it was checking. Search `tests/` for those words to find the test, and `stowah` for the
+  message it expected.
+- **To add a feature,** add its test first: each one is a line or two, and says in plain words what stowah should do.
+- **Releases make themselves** when a pull request is merged: a title that starts with `fix:` makes a patch release, `feat:`
+  a minor one, and anything else none ([tag.yaml](.github/workflows/tag.yaml)).
+- **Versions are pinned** in [lint/Containerfile](lint/Containerfile) and [tests/Containerfile](tests/Containerfile).
+  Renovate opens a pull request when there is a newer one.
 
 ## License
 
