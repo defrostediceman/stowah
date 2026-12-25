@@ -4,8 +4,12 @@
 [![Release](https://img.shields.io/github/v/release/defrostediceman/stowah)](https://github.com/defrostediceman/stowah/releases)
 [![License](https://img.shields.io/github/license/defrostediceman/stowah)](LICENSE)
 
-One bash script that reads one config file, fetches what it lists, checks it, and puts it where it runs.
-For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and software has to land in `/var`.
+A simple bash utility that keeps the software on one Linux machine in step with one config file.
+
+You list what the machine should have: containers, systemd extensions, Homebrew packages, Flatpaks. Once a day stowah
+fetches what is new, checks it and puts it in place. If a new extension fails its check, the one before comes back.
+
+It is made for image-based Linux such as Fedora bootc, where `/usr` is read-only and software has to live in `/var`.
 
 | Kind | Fetched with | Goes to |
 |---|---|---|
@@ -14,6 +18,15 @@ For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and soft
 | `sysext` | the same, or systemd-sysupdate | `/var/lib/extensions`, merged into `/usr` |
 | `brew` | Homebrew, from a Brewfile | Homebrew's prefix |
 | `flatpak` | Flatpak, from Flathub or another remote, or a bundle on a GitHub release | every user's apps (`--system`) |
+
+## What to expect
+
+- **It is young.** It started in December 2026 and runs on a couple of home machines. Settings can still change before 1.0.
+- **Only Fedora 45 bootc is tested.** It should work on other image-based systems, such as Fedora CoreOS, but nobody has
+  tried yet.
+- **It looks after the machine it runs on, and no other.** There is no server, no web page and nothing running in between:
+  a script, a config file and a timer.
+- **It never removes what you take out of the config.** That is yours to delete.
 
 ## Use
 
@@ -277,8 +290,9 @@ You need `git`, `podman` and `just`. Everything else runs in containers.
 - **A test failed?** It prints what it was checking. Search `tests/` for those words to find the test, and `stowah` for the
   message it expected.
 - **To add a feature,** add its test first: each one is a line or two, and says in plain words what stowah should do.
-- **Releases make themselves** when a pull request is merged: a title that starts with `fix:` makes a patch release, `feat:`
-  a minor one, and anything else none ([tag.yaml](.github/workflows/tag.yaml)).
+- **Releases** come from the titles of merged pull requests: `fix:` makes a patch release, `feat:` a minor one, anything
+  else none. The workflow that does it, [tag.yaml](.github/workflows/tag.yaml), is switched off for now, so `main` is ahead
+  of the last release.
 - **Versions are pinned** in [lint/Containerfile](lint/Containerfile) and [tests/Containerfile](tests/Containerfile).
   Renovate opens a pull request when there is a newer one.
 
