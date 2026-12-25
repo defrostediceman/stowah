@@ -14,7 +14,7 @@ ok() { if [[ $2 == "$3" ]]; then
     echo "ok   $1"
 else
     fail=$((fail + 1))
-    printf 'FAIL %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3"
+    printf 'FAIL %s (tests/system.sh:%s)\n  want: %s\n  got:  %s\n' "$1" "${BASH_LINENO[0]}" "$2" "$3"
 fi; }
 run() {
     stowah "$@" > out 2>&1

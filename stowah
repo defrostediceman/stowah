@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # stowah: fetch what a config file lists & put it where it runs.
+#
+# From top to bottom: reading the config; helpers; then a section for each kind (containers, extensions, Homebrew,
+# Flatpak), each with its own sync_ function; last, the commands & what they call. Sections start with `# --- `.
 set -euo pipefail
 shopt -s inherit_errexit nullglob
 
@@ -37,6 +40,7 @@ die() {
 
 # --- config: the part of TOML that is [kind.name] tables of strings & booleans ---
 
+# Keys are quoted, as in CFG["$item.$key"], or shfmt takes them for sums
 declare -A CFG=() SEEN=()
 ITEMS=()
 readonly -A KEYS=(
@@ -921,17 +925,16 @@ sync_brew() {
     log "brew.$name: up to date"
 }
 
-# --- commands ---
-
 # --- Flatpak ---
 
 # The remote an app comes from, or a bundle's runtime, added if it is not there: Flathub's address is known, another's
 # comes from url.
 flatpak_remote() {
-    local item=$1 remote url
+    local item=$1 remote remotes url
     remote=$(get "$item" remote flathub) url=$(get "$item" url)
     [[ -n $url || $remote != flathub ]] || url=https://dl.flathub.org/repo/flathub.flatpakrepo
-    if ! grep -qxF "$remote" <<< "$(flatpak remotes --system --columns=name)"; then
+    remotes=$(flatpak remotes --system --columns=name) || die "$item: flatpak cannot list its remotes"
+    if ! grep -qxF "$remote" <<< "$remotes"; then
         [[ -n $url ]] || die "$item: there is no remote $remote, & no url to add it from"
         flatpak remote-add --system --if-not-exists "$remote" "$url" >&2 || die "$item: cannot add the remote $remote"
     fi
@@ -1037,6 +1040,8 @@ sync_flatpak_bundle() (
     echo "$state $got" > "$STATE/flatpak/$1"
     log "$item: $tag installed"
 )
+
+# --- commands ---
 
 sync_item() {
     case ${1%%.*} in

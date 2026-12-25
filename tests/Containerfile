@@ -1,4 +1,4 @@
-# What `just test-system` runs in & against. Renovate raises the versions.
+# What the tests run in (`system`) & download from (`registry`). Renovate raises the versions.
 FROM docker.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 AS registry
 FROM registry.fedoraproject.org/fedora:45@sha256:fb43adac0dba253d719715aa2fe34f7067c2cc90e6d259066f48a50849f28d6f AS system
 RUN dnf -q install -y systemd systemd-container systemd-repart cryptsetup-libs erofs-utils openssl \

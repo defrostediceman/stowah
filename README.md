@@ -7,7 +7,7 @@
 A simple bash utility that keeps the software on one Linux machine in step with one config file.
 
 You list what the machine should have: containers, systemd extensions, Homebrew packages, Flatpaks. Once a day stowah
-fetches what is new, checks it and puts it in place. If a new extension fails its check, the one before comes back.
+fetches what is new, checks it and puts it in place.
 
 It is made for image-based Linux such as Fedora bootc, where `/usr` is read-only and software has to live in `/var`.
 
@@ -72,7 +72,8 @@ Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podma
 and curl for Flatpak bundles from GitHub.
 On Fedora, `systemd-dissect` is in `systemd-container`.
 
-Take `stowah` and its units from a [release](https://github.com/defrostediceman/stowah/releases), or run `just install`.
+Clone this repository and run `just install` as root. (The only [release](https://github.com/defrostediceman/stowah/releases), v0.1.0,
+is older than this page and reads another config file.)
 Then `systemctl enable stowah.service stowah.timer`: the service also runs at boot, which puts newly embedded containers
 in place after an OS update.
 
@@ -276,19 +277,20 @@ The old config place, `/etc/stowah.toml`, is no longer read: move it to `/etc/st
 
 ## Working on stowah
 
-You need `git`, `podman` and `just`. Everything else runs in containers.
+You need `git`, `podman` and `just`. Everything else runs in containers: the first `just test` downloads about 1.5 GB, and
+is silent while it does.
 
 | Command | What it does |
 |---|---|
-| `just hooks` | once, after cloning: runs `just lint` before every commit |
+| `just hooks` | once, after cloning: runs `just lint` before every commit (`git commit --no-verify` skips it) |
 | `just lint` | finds mistakes in the scripts, the workflow and the links between pages |
 | `just fmt` | puts the scripts and the justfile in the one format |
 | `just test` | the fast tests, with every outside program faked |
 | `just test-system` | the slow ones: real signatures, a registry and systemd. Needs sudo |
-| `just check` | all of the above that a pull request must pass |
+| `just check` | `lint`, `test` and `test-system`: what a pull request must pass |
 
-- **A test failed?** It prints what it was checking. Search `tests/` for those words to find the test, and `stowah` for the
-  message it expected.
+- **A test failed?** It prints what it was checking, the line of the test, and what stowah said. Search `stowah` for that
+  message.
 - **To add a feature,** add its test first: each one is a line or two, and says in plain words what stowah should do.
 - **Releases** come from the titles of merged pull requests: `fix:` makes a patch release, `feat:` a minor one, anything
   else none. The workflow that does it, [tag.yaml](.github/workflows/tag.yaml), is switched off for now, so `main` is ahead

@@ -1,5 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "docker:pinDigests", ":semanticCommits"],
-  "packageRules": [{"matchManagers": ["dockerfile"], "groupName": "test images"}]
+  "packageRules": [
+    {"matchFileNames": ["lint/Containerfile"], "groupName": "lint tools"},
+    {"matchFileNames": ["tests/Containerfile"], "groupName": "test images"}
+  ]
 }

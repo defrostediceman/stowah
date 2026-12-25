@@ -1,8 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-scripts := "stowah tests/unit.sh tests/system.sh"
-
-# The tools from lint/Containerfile, with this folder mounted & no network
+# Run a command in the image of lint/Containerfile, with this folder mounted & no network
 tools := 'podman run --rm --network=none --security-opt label=disable -v "$PWD:/src" -w /src localhost/stowah-lint'
 
 [private]
@@ -12,19 +10,17 @@ default:
 # Everything a pull request must pass
 check: lint test test-system
 
-# Find mistakes in the scripts, workflows & links between pages: takes seconds
+# Find mistakes in every script, the workflows & the links between pages: takes seconds
 lint: _tools
-    @{{ tools }} shellcheck {{ scripts }}
-    @{{ tools }} shfmt -d {{ scripts }}
-    @{{ tools }} actionlint .github/workflows/*.yaml
+    @{{ tools }} bash -c 'shellcheck $(shfmt -f .)'
+    @{{ tools }} bash -c 'shfmt -d . && just --fmt --check' || { echo "To fix the format: just fmt" >&2; exit 1; }
+    @{{ tools }} actionlint .github/workflows/*
     @{{ tools }} lychee -q --offline --include-fragments README.md
-    @just --fmt --check
     @echo "lint: ok"
 
-# Put the scripts & this file in the one format
+# Put every script & this file in the one format
 fmt: _tools
-    @{{ tools }} shfmt -w {{ scripts }}
-    @just --fmt
+    @{{ tools }} bash -c 'shfmt -w . && just --fmt'
 
 # Run `just lint` before every commit, from now on
 hooks:
@@ -33,7 +29,7 @@ hooks:
 _tools:
     @podman build -q -t localhost/stowah-lint lint > /dev/null
 
-# Fast tests, with every outside program faked
+# Fast tests, with every outside program faked. As you, not root (keep-id): some check what a user may do
 test:
     @podman build -q -t localhost/stowah-test-system --target system tests > /dev/null
     @podman run --rm --network=none --userns=keep-id --security-opt label=disable -v "$PWD:/src:ro" -w /src localhost/stowah-test-system tests/unit.sh
