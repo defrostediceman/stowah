@@ -72,8 +72,11 @@ Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podma
 and curl for Flatpak bundles from GitHub.
 On Fedora, `systemd-dissect` is in `systemd-container`.
 
-Clone this repository and run `just install` as root. (The only [release](https://github.com/defrostediceman/stowah/releases), v0.1.0,
-is older than this page and reads another config file.)
+stowah belongs in the OS image: `/usr` is read-only on the running machine. Where you build the image, clone this
+repository and run `just install` as root. Don't take v0.1.0, the only
+[release](https://github.com/defrostediceman/stowah/releases) so far: it is older than this page and reads another config
+file.
+
 Then `systemctl enable stowah.service stowah.timer`: the service also runs at boot, which puts newly embedded containers
 in place after an OS update.
 
