@@ -1,43 +1,52 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-scripts := "stowah tests/unit.sh tests/system.sh"
-_pin := 'sed -nE "s/^FROM ([^ ]+) AS $1$/\1/p" "$2"'
-pins := justfile_directory() / "tests/Containerfile"
-shellcheck := shell(_pin, "shellcheck", pins)
-shfmt := shell(_pin, "shfmt", pins)
-registry := shell(_pin, "registry", pins)
+# Run a command in the image of lint/Containerfile, with this folder mounted & no network
+tools := 'podman run --rm --network=none --security-opt label=disable -v "$PWD:/src" -w /src localhost/stowah-lint'
 
 [private]
 default:
     @just --list --unsorted
 
 # Everything a pull request must pass
-ci: lint test test-system
+check: lint test test-system
 
-# Check the scripts for mistakes & formatting
-lint:
-    podman run --rm --security-opt label=disable -v "$PWD:/src:ro" -w /src {{ shellcheck }} {{ scripts }}
-    podman run --rm --security-opt label=disable -v "$PWD:/src:ro" -w /src {{ shfmt }} -d -i 4 -ci -sr {{ scripts }}
+# Find mistakes in every script, the workflows & the links between pages: takes seconds
+lint: _tools
+    @{{ tools }} bash -c 'shellcheck $(shfmt -f .)'
+    @{{ tools }} bash -c 'shfmt -d . && just --fmt --check' || { echo "To fix the format: just fmt" >&2; exit 1; }
+    @{{ tools }} actionlint .github/workflows/*
+    @{{ tools }} lychee -q --offline --include-fragments README.md
+    @echo "lint: ok"
 
-# Reformat the scripts
-fmt:
-    podman run --rm --security-opt label=disable -v "$PWD:/src" -w /src {{ shfmt }} -w -i 4 -ci -sr {{ scripts }}
+# Put every script & this file in the one format
+fmt: _tools
+    @{{ tools }} bash -c 'shfmt -w . && just --fmt'
 
-# Fast tests, with every outside program faked
+# Run `just lint` before every commit, from now on
+hooks:
+    git config core.hooksPath .githooks
+
+_tools:
+    @podman build -q -t localhost/stowah-lint lint > /dev/null
+
+# Fast tests, with every outside program faked. As you, not root (keep-id): some check what a user may do
 test:
-    tests/unit.sh
+    @podman build -q -t localhost/stowah-test-system --target system tests > /dev/null
+    @podman run --rm --network=none --userns=keep-id --security-opt label=disable -v "$PWD:/src:ro" -w /src localhost/stowah-test-system tests/unit.sh
 
-# Real signatures, registry & systemd, in a throwaway privileged container
+# Real signatures, registry & systemd, in a throwaway container: needs sudo
 test-system:
     #!/usr/bin/env bash
     set -euo pipefail
     podman=(podman); [[ $(id -u) == 0 ]] || podman=(sudo podman)
-    "${podman[@]}" build -q -t localhost/stowah-test --target system -f tests/Containerfile tests > /dev/null
+    for target in system registry; do
+        "${podman[@]}" build -q -t "localhost/stowah-test-$target" --target "$target" tests > /dev/null
+    done
     n=stowah-test-$$
     trap 'for c in "$n-reg" "$n"; do "${podman[@]}" rm -f -t 2 -v "$c" > /dev/null || true; done' EXIT
     "${podman[@]}" run -d --name "$n" --privileged --systemd=always -v /dev:/dev -v "$PWD/stowah:/usr/bin/stowah:ro" \
-        -v "$PWD/tests/system.sh:/system.sh:ro" -v /var/tmp -v /var/lib/extensions.mutable localhost/stowah-test > /dev/null
-    "${podman[@]}" run -d --name "$n-reg" --network "container:$n" {{ registry }} > /dev/null
+        -v "$PWD/tests/system.sh:/system.sh:ro" -v /var/tmp -v /var/lib/extensions.mutable localhost/stowah-test-system > /dev/null
+    "${podman[@]}" run -d --name "$n-reg" --network "container:$n" localhost/stowah-test-registry > /dev/null
     "${podman[@]}" exec "$n" systemctl is-system-running --wait > /dev/null || true
     "${podman[@]}" exec "$n" bash /system.sh
 

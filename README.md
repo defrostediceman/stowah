@@ -1,7 +1,15 @@
 # stowah
 
-One bash script that reads one config file, fetches what it lists, checks it, and puts it where it runs.
-For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and software has to land in `/var`.
+[![CI](https://github.com/defrostediceman/stowah/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/defrostediceman/stowah/actions/workflows/ci.yaml)
+[![Release](https://img.shields.io/github/v/release/defrostediceman/stowah)](https://github.com/defrostediceman/stowah/releases)
+[![License](https://img.shields.io/github/license/defrostediceman/stowah)](LICENSE)
+
+A simple bash utility that keeps the software on one Linux machine in step with one config file.
+
+You list what the machine should have: containers, systemd extensions, Homebrew packages, Flatpaks. Once a day stowah
+fetches what is new, checks it and puts it in place.
+
+It is made for image-based Linux such as Fedora bootc, where `/usr` is read-only and software has to live in `/var`.
 
 | Kind | Fetched with | Goes to |
 |---|---|---|
@@ -10,6 +18,15 @@ For image-based Linux (bootc, Fedora CoreOS), where `/usr` is read-only and soft
 | `sysext` | the same, or systemd-sysupdate | `/var/lib/extensions`, merged into `/usr` |
 | `brew` | Homebrew, from a Brewfile | Homebrew's prefix |
 | `flatpak` | Flatpak, from Flathub or another remote, or a bundle on a GitHub release | every user's apps (`--system`) |
+
+## What to expect
+
+- **It is young.** It started in December 2026 and runs on a couple of home machines. Settings can still change before 1.0.
+- **Only Fedora 45 bootc is tested.** It should work on other image-based systems, such as Fedora CoreOS, but nobody has
+  tried yet.
+- **It looks after the machine it runs on, and no other.** There is no server, no web page and nothing running in between:
+  a script, a config file and a timer.
+- **It never removes what you take out of the config.** That is yours to delete.
 
 ## Use
 
@@ -55,7 +72,10 @@ Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podma
 and curl for Flatpak bundles from GitHub.
 On Fedora, `systemd-dissect` is in `systemd-container`.
 
-Take `stowah` and its units from a [release](https://github.com/defrostediceman/stowah/releases), or run `just install`.
+stowah belongs in the OS image: `/usr` is read-only on the running machine. Where you build the image, take `stowah` and
+its two units from the latest [release](https://github.com/defrostediceman/stowah/releases), or clone this repository and
+run `just install` as root.
+
 Then `systemctl enable stowah.service stowah.timer`: the service also runs at boot, which puts newly embedded containers
 in place after an OS update.
 
@@ -257,10 +277,27 @@ It is not passed to other users' Podman, which uses that user's own login.
 
 The old config place, `/etc/stowah.toml`, is no longer read: move it to `/etc/stowah/config.toml`.
 
-## Development
+## Working on stowah
 
-`just ci` runs everything: `lint` (shellcheck & shfmt), `test` (fast, with outside programs faked) and `test-system`
-(real signatures, registry and systemd in a throwaway privileged container, so it needs sudo).
+You need `git`, `podman` and `just`. Everything else runs in containers: the first `just test` downloads about 1.5 GB, and
+is silent while it does.
+
+| Command | What it does |
+|---|---|
+| `just hooks` | once, after cloning: runs `just lint` before every commit (`git commit --no-verify` skips it) |
+| `just lint` | finds mistakes in the scripts, the workflow and the links between pages |
+| `just fmt` | puts the scripts and the justfile in the one format |
+| `just test` | the fast tests, with every outside program faked |
+| `just test-system` | the slow ones: real signatures, a registry and systemd. Needs sudo |
+| `just check` | `lint`, `test` and `test-system`: what a pull request must pass |
+
+- **A test failed?** It prints what it was checking, the line of the test, and what stowah said. Search `stowah` for that
+  message.
+- **To add a feature,** add its test first: each one is a line or two, and says in plain words what stowah should do.
+- **Releases make themselves** when a pull request is merged ([tag.yaml](.github/workflows/tag.yaml)). Its title decides:
+  `fix:` makes a patch release, `feat:` a minor one, anything else none.
+- **Versions are pinned** in [lint/Containerfile](lint/Containerfile) and [tests/Containerfile](tests/Containerfile).
+  Renovate opens a pull request when there is a newer one.
 
 ## License
 

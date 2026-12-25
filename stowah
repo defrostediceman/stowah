@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # stowah: fetch what a config file lists & put it where it runs.
+#
+# From top to bottom: reading the config; helpers; then a section for each kind (containers, extensions, Homebrew,
+# Flatpak), each with its own sync_ function; last, the commands & what they call. Sections start with `# --- `.
 set -euo pipefail
 shopt -s inherit_errexit nullglob
 
@@ -37,6 +40,7 @@ die() {
 
 # --- config: the part of TOML that is [kind.name] tables of strings & booleans ---
 
+# Keys are quoted, as in CFG["$item.$key"], or shfmt takes them for sums
 declare -A CFG=() SEEN=()
 ITEMS=()
 readonly -A KEYS=(
@@ -69,9 +73,9 @@ read_config() {
             key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
             [[ -n $item ]] || die "$file:$n: '$key' is outside a [kind.name] table"
             [[ ${KEYS[${item%%.*}]} == *" $key "* ]] || die "$file:$n: ${item%%.*} has no setting '$key'"
-            [[ -z ${CFG[$item.$key]+x} ]] || die "$file:$n: '$key' is set twice"
+            [[ -z ${CFG["$item.$key"]+x} ]] || die "$file:$n: '$key' is set twice"
             [[ $value != *[[:cntrl:]]* ]] || die "$file:$n: control character in '$key'"
-            CFG[$item.$key]=$value
+            CFG["$item.$key"]=$value
         else
             die "$file:$n: not understood (tables are [kind.name]; values are strings without escapes, true or false): $line"
         fi
@@ -92,7 +96,7 @@ reread_config() {
     read_config "$1"
 }
 
-get() { printf '%s' "${CFG[$1.$2]:-${3:-}}"; }
+get() { printf '%s' "${CFG["$1.$2"]:-${3:-}}"; }
 
 check_item() {
     local item=$1 image key a
@@ -110,12 +114,12 @@ check_item() {
         sysext | confext)
             [[ $(get "$item" kernel false) =~ ^(true|false)$ ]] || die "$item: kernel is true or false"
             if [[ $(get "$item" kernel) == true ]]; then
-                [[ -z ${CFG[$item.sysupdate]:-} ]] || die "$item: kernel = true needs image & key, not sysupdate"
+                [[ -z ${CFG["$item.sysupdate"]:-} ]] || die "$item: kernel = true needs image & key, not sysupdate"
                 image=$(get "$item" image)
                 [[ $image =~ :[^/@:]*\{kernel\}[^/@:]*$ && ${image%:*} != *\{kernel\}* ]] ||
                     die "$item: with kernel = true, the image's tag holds {kernel}, such as ghcr.io/me/nvidia:{kernel}"
             fi
-            if [[ -n ${CFG[$item.sysupdate]:-} ]]; then
+            if [[ -n ${CFG["$item.sysupdate"]:-} ]]; then
                 [[ -z $image$key && $(get "$item" sysupdate) =~ ^[A-Za-z0-9_-]+$ ]] ||
                     die "$item: sysupdate is a component name, used without image or key"
             else
@@ -136,14 +140,14 @@ check_item() {
             [[ $(get "$item" remote flathub) =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || die "$item: remote is a remote's name"
             [[ -z $(get "$item" url) || $(get "$item" url) =~ ^https://[^[:space:]\"]+$ ]] ||
                 die "$item: url is the https address of the remote's .flatpakrepo"
-            if [[ -n ${CFG[$item.github]:-} ]]; then
+            if [[ -n ${CFG["$item.github"]:-} ]]; then
                 [[ $(get "$item" github) =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "$item: github is a repository, such as owner/repo"
                 [[ $(get "$item" tag v) =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "$item: tag is a release's tag, such as v1.2.3"
                 a=$(get "$item" asset x)
                 [[ ${a//\{arch\}/} =~ ^[A-Za-z0-9._*?+-]+$ ]] || die "$item: asset is a file name pattern, such as *.{arch}.flatpak"
                 [[ $(get "$item" sha256 "$(printf %064d 0)") =~ ^[0-9A-Fa-f]{64}$ ]] || die "$item: sha256 is the bundle's, 64 hex digits"
             else
-                [[ -z ${CFG[$item.tag]:-}${CFG[$item.asset]:-}${CFG[$item.sha256]:-} ]] || die "$item: tag, asset & sha256 go with github"
+                [[ -z ${CFG["$item.tag"]:-}${CFG["$item.asset"]:-}${CFG["$item.sha256"]:-} ]] || die "$item: tag, asset & sha256 go with github"
             fi
             ;;
     esac
@@ -445,7 +449,7 @@ inspect_extension() (
     # Files without a label are unreadable to confined programs: a confext like that
     # breaks every login.
     if grep -qw selinuxfs /proc/filesystems; then
-        bad=$(find "$mnt" -printf '%Z /%P\n' | grep -m1 -E ':unlabeled_t:|^[^:]* ' || true)
+        bad=$(grep -m1 -E ':unlabeled_t:|^[^:]* ' < <(find "$mnt" -printf '%Z /%P\n') || true)
         # No label & one this machine's policy does not know both read as unlabeled_t
         [[ -z $bad ]] || die "$kind.$name: ${bad#* } has no SELinux label, or one this machine's policy does not know: build the image with labels, or update the machine if it was built for a newer one"
     fi
@@ -870,7 +874,7 @@ prune_kernels() {
         d=${d%/}
         l=$ROOT/var/lib/extensions/${d##*/}.raw
         [[ -f $d/attempt && $(< "$d/attempt") == "$item" && ! -e $d/item ]] || continue
-        [[ $d != "$keep" && $d != "$STATE/sysext/${item#*.}-$KERNEL" && -z ${SEEN[sysext.${d##*/}]:-} ]] || continue
+        [[ $d != "$keep" && $d != "$STATE/sysext/${item#*.}-$KERNEL" && -z ${SEEN["sysext.${d##*/}"]:-} ]] || continue
         [[ -L $l && $(readlink "$l") == "$d/"* ]] && continue
         rm -rf -- "$d"
     done
@@ -921,17 +925,16 @@ sync_brew() {
     log "brew.$name: up to date"
 }
 
-# --- commands ---
-
 # --- Flatpak ---
 
 # The remote an app comes from, or a bundle's runtime, added if it is not there: Flathub's address is known, another's
 # comes from url.
 flatpak_remote() {
-    local item=$1 remote url
+    local item=$1 remote remotes url
     remote=$(get "$item" remote flathub) url=$(get "$item" url)
     [[ -n $url || $remote != flathub ]] || url=https://dl.flathub.org/repo/flathub.flatpakrepo
-    if ! flatpak remotes --system --columns=name | grep -qxF "$remote"; then
+    remotes=$(flatpak remotes --system --columns=name) || die "$item: flatpak cannot list its remotes"
+    if ! grep -qxF "$remote" <<< "$remotes"; then
         [[ -n $url ]] || die "$item: there is no remote $remote, & no url to add it from"
         flatpak remote-add --system --if-not-exists "$remote" "$url" >&2 || die "$item: cannot add the remote $remote"
     fi
@@ -1037,6 +1040,8 @@ sync_flatpak_bundle() (
     echo "$state $got" > "$STATE/flatpak/$1"
     log "$item: $tag installed"
 )
+
+# --- commands ---
 
 sync_item() {
     case ${1%%.*} in

@@ -5,17 +5,18 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 stowah=$PWD/stowah tmp=$(mktemp -d) pass=0 fail=0
 trap 'rm -rf "$tmp"' EXIT
-mkdir "$tmp/bin"
+mkdir "$tmp/bin" && : > "$tmp/out"
 export PATH="$tmp/bin:$PATH" LOG="$tmp/log" ME
 ME=$(id -un)
 
 ok() { if [[ $2 == "$3" ]]; then pass=$((pass + 1)); else
     fail=$((fail + 1))
-    printf 'FAIL %s\n  want: %s\n  got:  %s\n' "$1" "$2" "$3"
+    printf 'FAIL %s (tests/unit.sh:%s)\n  want: %s\n  got:  %s\n' "$1" "${BASH_LINENO[0]}" "$2" "$3"
+    sed 's/^/  stowah said: /' "$tmp/out"
 fi; }
 fake() { printf '#!/usr/bin/env bash\necho "%s $*" >> "$LOG"\n%s\n' "$1" "$2" > "$tmp/bin/$1" && chmod +x "$tmp/bin/$1"; }
 fresh() {
-    rm -rf "$tmp/root" && mkdir -p "$tmp/root/etc/stowah" && : > "$LOG"
+    rm -rf "${tmp:?}/root" && mkdir -p "$tmp/root/etc/stowah" && : > "$LOG"
     export STOWAH_ROOT="$tmp/root"
 }
 config() { cat > "$tmp/root/etc/stowah/config.toml"; }
@@ -155,11 +156,13 @@ ok "two at once" 1 "$(cat "$tmp/rc")"
 
 # --- Flatpak ---
 fresh
-fake flatpak 'case $1 in remotes) printf "%s\n" ${REMOTES:-fedora} ;; install) exit "${FLATPAK_RC:-0}" ;; esac'
+fake flatpak 'case $1 in remotes) printf "%s\n" ${REMOTES:-fedora}; exit "${REMOTES_RC:-0}" ;; install) exit "${FLATPAK_RC:-0}" ;; esac'
 printf '[flatpak.disks]\napp = "org.gnome.DiskUtility"\n' | config
 ok "flatpak: Flathub added, the app installed or updated" "0 1 1" "$(run sync) $(did 'flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo') $(did 'flatpak install --system --noninteractive --or-update flathub org.gnome.DiskUtility')"
 : > "$LOG"
 ok "flatpak: a remote already there is not added again" "0 0" "$(REMOTES=flathub run sync) $(did 'flatpak remote-add')"
+ok "flatpak: nor when it is the first of a very long list" "0 0" "$(REMOTES="flathub $(seq 20000)" run sync) $(did 'flatpak remote-add')"
+ok "flatpak: says so if the remotes cannot be listed" "1 1" "$(REMOTES_RC=1 run sync) $(grep -c 'cannot list its remotes' "$tmp/out")"
 ok "flatpak: a failed install fails" 1 "$(REMOTES=flathub FLATPAK_RC=1 run sync)"
 printf '[flatpak.x]\napp = "org.example.X"\nremote = "mine"\n' | config
 ok "flatpak: another remote that is not there, without url: fails" 1 "$(run sync)"
