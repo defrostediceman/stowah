@@ -72,10 +72,9 @@ Needs bash, coreutils, findutils, util-linux, jq, skopeo and systemd, then Podma
 and curl for Flatpak bundles from GitHub.
 On Fedora, `systemd-dissect` is in `systemd-container`.
 
-stowah belongs in the OS image: `/usr` is read-only on the running machine. Where you build the image, clone this
-repository and run `just install` as root. Don't take v0.1.0, the only
-[release](https://github.com/defrostediceman/stowah/releases) so far: it is older than this page and reads another config
-file.
+stowah belongs in the OS image: `/usr` is read-only on the running machine. Where you build the image, take `stowah` and
+its two units from the latest [release](https://github.com/defrostediceman/stowah/releases), or clone this repository and
+run `just install` as root.
 
 Then `systemctl enable stowah.service stowah.timer`: the service also runs at boot, which puts newly embedded containers
 in place after an OS update.
@@ -295,9 +294,8 @@ is silent while it does.
 - **A test failed?** It prints what it was checking, the line of the test, and what stowah said. Search `stowah` for that
   message.
 - **To add a feature,** add its test first: each one is a line or two, and says in plain words what stowah should do.
-- **Releases** come from the titles of merged pull requests: `fix:` makes a patch release, `feat:` a minor one, anything
-  else none. The workflow that does it, [tag.yaml](.github/workflows/tag.yaml), is switched off for now, so `main` is ahead
-  of the last release.
+- **Releases make themselves** when a pull request is merged ([tag.yaml](.github/workflows/tag.yaml)). Its title decides:
+  `fix:` makes a patch release, `feat:` a minor one, anything else none.
 - **Versions are pinned** in [lint/Containerfile](lint/Containerfile) and [tests/Containerfile](tests/Containerfile).
   Renovate opens a pull request when there is a newer one.
 
