@@ -26,8 +26,9 @@ fmt: _tools
 hooks:
     git config core.hooksPath .githooks
 
+# --pull=never first: else each run asks the registries about images that are here already
 _tools:
-    @podman build -q -t localhost/stowah-lint lint > /dev/null
+    @podman build -q --pull=never -t localhost/stowah-lint lint &> /dev/null || podman build -q -t localhost/stowah-lint lint > /dev/null
 
 # Fast tests, with every outside program faked. As you, not root (keep-id): some check what a user may do
 test:
