@@ -60,7 +60,7 @@ stowah fetch --kernel K         # put kernel-bound sysexts in place for kernel K
                                 # (--trust-root DIR: checked as the OS at DIR, such as a staged one, would)
 ```
 
-`stowah.timer` runs `stowah sync` daily. One item failing does not stop the others, and the run then exits 1.
+`stowah.timer` runs `stowah sync` daily. One item failing does not stop the others, and the run then exits 1. The service then tries again, three times at most.
 
 `stowah sync` does confexts first, then the rest in the order the config lists them. A confext can ship the config
 itself: if merging one changes it, the rest of the run is done as the new config says. A confext the new config adds
