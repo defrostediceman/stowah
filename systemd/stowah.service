@@ -5,6 +5,8 @@ After=network-online.target
 Wants=network-online.target
 ConditionPathExists=|/etc/stowah/config.toml
 ConditionPathExists=|/usr/lib/stowah/stowah.toml
+StartLimitIntervalSec=1h
+StartLimitBurst=4
 
 [Service]
 Type=oneshot
@@ -14,6 +16,9 @@ ImportCredential=stowah.registry
 # A GitHub token, for the API's higher rate limit (flatpak bundles from releases)
 ImportCredential=stowah.github
 TimeoutStartSec=1h
+# Wi-Fi may connect only after network-online.target: three more tries, a minute apart
+Restart=on-failure
+RestartSec=1min
 # No sandboxing: options that give the service its own mounts hide the merge from the system.
 
 [Install]
