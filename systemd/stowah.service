@@ -1,7 +1,8 @@
 [Unit]
 Description=Fetch & apply what stowah's config lists
 Documentation=https://github.com/defrostediceman/stowah
-After=network-online.target
+# After multi-user.target, or the start would count as finished only when every download is done
+After=network-online.target multi-user.target
 Wants=network-online.target
 ConditionPathExists=|/etc/stowah/config.toml
 ConditionPathExists=|/usr/lib/stowah/stowah.toml
