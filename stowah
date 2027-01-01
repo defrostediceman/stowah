@@ -194,13 +194,22 @@ sync_container() {
     fi
     new=$(container_id "$user" "$image")
     [[ -n $new ]] || die "container.$name: $image is not in $user's storage after the copy"
+    local pending=$STATE/container.$name.restart
     if [[ $new == "$old" ]]; then
+        if [[ -n $unit && -f $pending && $(< "$pending") == "$user $unit $new" ]]; then
+            as_user "$user" "${manager[@]}" restart "$unit"
+        fi
+        rm -f "$pending"
         log "container.$name: up to date"
         return
     fi
     log "container.$name: now ${new:0:12}"
     # Before the old copy goes: until then the container still uses it.
-    [[ -z $unit ]] || as_user "$user" "${manager[@]}" restart "$unit"
+    if [[ -n $unit ]]; then
+        echo "$user $unit $new" > "$pending"
+        as_user "$user" "${manager[@]}" restart "$unit"
+    fi
+    rm -f "$pending"
     # Remove only the copy just replaced, and only if nothing else names or uses it.
     if [[ -n $old && $(as_user "$user" podman image inspect --format '{{len .RepoTags}}' "$old" 2> /dev/null || true) == 0 ]]; then
         as_user "$user" podman rmi "$old" > /dev/null 2>&1 || log "container.$name: kept ${old:0:12}, still in use"

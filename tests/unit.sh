@@ -106,7 +106,7 @@ web
 echo new > "$tmp/root/id"
 run sync > /dev/null
 ok "unchanged removes nothing" 0 "$(did 'podman rmi')"
-fake systemctl :
+fake systemctl 'exit "${RESTART_RC:-0}"'
 fresh
 web
 echo 'unit = "web.service"' >> "$tmp/root/etc/stowah/config.toml"
@@ -116,6 +116,10 @@ ok "restarts its unit, then removes the old copy" "systemctl --user restart web.
 : > "$LOG"
 run sync > /dev/null
 ok "unchanged restarts nothing" 0 "$(did systemctl)"
+echo old > "$tmp/root/id"
+ok "restart failed" 1 "$(RESTART_RC=1 run sync)"
+ok "same image retries the restart" "0 2" "$(run sync) $(did systemctl)"
+ok "success clears the retry" "0 2" "$(run sync) $(did systemctl)"
 fresh
 web
 e=$tmp/root/usr/lib/stowah/container/web
