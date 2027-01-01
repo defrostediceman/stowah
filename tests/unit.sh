@@ -507,6 +507,13 @@ ok "the wrong SYSEXT_LEVEL: refused" "1 no" "$(LEVEL=SYSEXT_LEVEL=9 run fetch --
 ok "refused under the image policy: nothing put in place" "1 no" "$(DISSECT_RC=1 POLICY=root=signed+absent run fetch --kernel 3.0-1.x86_64) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
 : > "$LOG"
 ok "fetch for the running kernel is sync" "0 1" "$(NEW=2 run fetch --kernel 1.0-1.x86_64 sysext.nvidia) $(did 'systemd-sysext refresh')"
+live=$ext/nvidia-1.0-1.x86_64.raw
+previous=$state/nvidia-1.0-1.x86_64/previous
+before="$(readlink "$live") $(readlink "$previous")"
+fake sync '[[ $* != "-f "*".raw" ]]'
+ok "failed flush restores both links" "1 $before" "$(NEW=3 run sync) $(readlink "$live") $(readlink "$previous")"
+ok "failed first flush leaves no link" "1 no" "$(run fetch --kernel 3.0-1.x86_64) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
+rm "$tmp/bin/sync"
 ok "fetch is for kernel-bound sysexts only" 1 "$(
     printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" >> "$tmp/root/etc/stowah/config.toml"
     run fetch --kernel 2.0-1.x86_64 sysext.f

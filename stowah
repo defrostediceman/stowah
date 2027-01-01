@@ -483,10 +483,29 @@ fetch_extension() (
     mv "$tmp/image/${layer#sha256:}" "$out"
 )
 
+restore_link() {
+    if [[ -n $1 ]]; then link "$1" "$2"; else rm -f "$2"; fi
+}
+
+# Save both targets before changing either. A failed flush must leave the old version selected.
+install_version() {
+    local dir=$1 live=$2 raw=$3 old target previous
+    target=$(readlink "$live" || true)
+    old=$(version_of "$live")
+    previous=$(version_of_previous "$dir")
+    if [[ -n $old && $target != "$raw" ]] && ! is_rejected "$dir" "$old"; then
+        link "$old" "$dir/previous" || return 1
+    fi
+    if link "$raw" "$live" && sync -f "$live"; then return 0; fi
+    restore_link "$target" "$live" || log "could not restore $live"
+    restore_link "$previous" "$dir/previous" || log "could not restore $dir/previous"
+    return 1
+}
+
 # Try a version & keep it if it passes: activate ITEM HASH. Returns what refresh does.
 # Called with errexit off, so every step that matters is tested.
 activate() {
-    local item=$1 hash=$2 name dir live trial old rc=0
+    local item=$1 hash=$2 name dir live trial rc=0
     name=$(ext_name "$item")
     ext_dirs "$item"
     local l
@@ -496,13 +515,9 @@ activate() {
             return 1
         fi
     done
-    old=$(version_of "$live")
     trap 'go_back "$item" "$trial"; exit 1' TERM INT HUP
     mkdir -p "${live%/*}" "${trial%/*}" && link "$dir/$hash/$name.raw" "$trial" && refresh "$item" || rc=$?
-    if [[ $rc == 0 && -n $old && $old != "$hash" ]] && ! is_rejected "$dir" "$old"; then
-        link "$old" "$dir/previous" || rc=1
-    fi
-    if [[ $rc == 0 ]] && link "$dir/$hash/$name.raw" "$live" && sync -f "$live"; then
+    if [[ $rc == 0 ]] && install_version "$dir" "$live" "$dir/$hash/$name.raw"; then
         rm -f "$trial"
     else
         [[ $rc != 0 ]] || rc=1
@@ -747,7 +762,7 @@ sync_extension() {
 # under the image policy & for its SYSEXT_LEVEL, & linked, but neither merged nor its check run. systemd-sysext
 # leaves it out until that kernel boots, as the host's SYSEXT_LEVEL differs.
 stage_extension() {
-    local item=$1 name dir live trial digest version old
+    local item=$1 name dir live trial digest version
     name=$(ext_name "$item")
     ext_dirs "$item"
     if [[ -e $live || -L $live ]] && [[ $(readlink "$live") != "$dir/"* ]]; then
@@ -775,11 +790,8 @@ stage_extension() {
         log "$item: up to date for kernel $KERNEL"
         return
     fi
-    old=$(version_of "$live")
-    if [[ -n $old && $old != "$digest" ]] && ! is_rejected "$dir" "$old"; then link "$old" "$dir/previous"; fi
     mkdir -p "${live%/*}"
-    link "$version/$name.raw" "$live"
-    sync -f "$live"
+    install_version "$dir" "$live" "$version/$name.raw" || exit 1
     mark_kernel "$item"
     prune "$item"
     prune_kernels "$item"
