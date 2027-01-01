@@ -152,11 +152,11 @@ ok "a bad neighbour fails the run" 1 "$(run sync sysext.tool)"
 rm /var/lib/extensions/junk.raw
 ok "and condemns nothing" "0 t2" "$(run sync) $(cat /usr/share/tool.txt)"
 
-sed -i 's/^check = .*/check = "sleep 60"/' /etc/stowah/config.toml
+sed -i 's/^check = .*/check = "cp \/etc\/net.txt \/run\/loaded; if grep -q slow \/run\/loaded; then sleep 60; fi"/' /etc/stowah/config.toml
 publish confext net slow
 setsid stowah sync confext.net > /dev/null 2>&1 &
 for _ in {1..100}; do
-    [[ $(etc) == slow ]] && break
+    [[ $(< /run/loaded) == slow ]] && break
     sleep 0.1
 done
 ok "on trial, the link used at boot is still the old one" "slow five" "$(etc) $(
@@ -168,6 +168,7 @@ ok "on trial, the link used at boot is still the old one" "slow five" "$(etc) $(
 stop TERM $!
 wait $! 2> /dev/null
 ok "stopped on trial: goes back" five "$(etc)"
+ok "stopped on trial: reloads the old settings" five "$(< /run/loaded)"
 setsid stowah sync confext.net > /dev/null 2>&1 &
 for _ in {1..100}; do
     [[ $(etc) == slow ]] && break
