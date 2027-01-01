@@ -162,10 +162,11 @@ An extension can replace any file in `/etc` or `/usr`, so a new version is kept 
 
 - its signature matches `key`. There is no setting to skip that;
 - it mounts under the machine's image policy (`ImagePolicy=` in `sysext.conf` or `confext.conf`, or else systemd's
-  default): one the policy refuses, such as an image signed for a certificate the machine does not ship, would stop
-  every image of its kind from merging at the next boot. What decides that is the merge in the initramfs, which sees
-  only the certificates in `/usr/lib/verity.d`, so only those count: one in `/etc/verity.d` or `/run/verity.d` would let
-  the image merge now but not at the next boot;
+  default): one the policy refuses, such as an image signed for a certificate the machine does not trust, would stop
+  every image of its kind from merging at the next boot. What decides that is the merge in the initramfs, so only the
+  certificates it will see count: those in `/usr/lib/verity.d`, and in `/etc/verity.d` on the disk
+  ([more](#your-own-extensions-on-somebody-elses-image)). One in `/run/verity.d`, or only in the writable layer of a
+  merged confext, would let the image merge now but not at the next boot;
 - on a machine with SELinux, every file in it has a label this machine's policy knows. Without labels a confext can
   block every login; a label it does not know (built for a newer base) is refused the same way;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
@@ -181,7 +182,7 @@ With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up
 policy, stowah then mounts every image in `/var/lib/extensions` (or `/var/lib/confexts`, and in `NAME.raw.v` directories
 there), whatever its name, under that policy, as above, until the policy has taken it, and takes out one the policy
 refuses. What it took is kept in `/var/lib/stowah/sysext.approved` (or `confext.approved`) while the policy and the
-certificates in `/usr/lib/verity.d` stay the same, so an image a failed run left unchecked is checked by the next.
+certificates that count stay the same, so an image a failed run left unchecked is checked by the next.
 Which files are the component's it asks systemd-sysupdate (`list --offline`, systemd 257 or later: an older one stops
 the run, as stowah cannot tell), before and after the update; if it cannot tell after the update, it still checks,
 deletes nothing and fails the run. A `CurrentSymlink=` goes
@@ -193,6 +194,34 @@ one is there. A refused image, or link to one, that is not the component's is le
 policy nothing is checked, as before. Let stowah alone run its components: `systemd-sysupdate.timer` updating them
 too would put an image in place that nothing checks. Stowah makes sure the extension is merged and runs `check`: it does
 not look at labels, go back or roll back.
+
+### Your own extensions on somebody else's image
+
+An image that merges only signed extensions trusts its maker's certificate. To add your own, put it in `/etc/verity.d`:
+a regular file named `*.crt`, in a folder that, like the file, is root's and writable by root alone.
+
+```sh
+sudo install -Dm 644 my.crt /etc/verity.d/my.crt
+```
+
+While a confext is merged (`findmnt /etc` shows an overlay named `confext`), that would only reach the writable layer
+over `/etc`, which the next start does not read in time. Then write to the disk's `/etc`, under it:
+
+```sh
+sudo unshare -m sh -c 'umount -l /etc && install -Dm 644 my.crt /etc/verity.d/my.crt && restorecon -R /etc/verity.d'
+```
+
+- **What it means:** whoever has that certificate's key can replace any file in `/etc` and `/usr` of this machine, as long
+  as the item's `key` matches too. Only root can add one.
+- **For a confext** the certificates in `/usr/lib/verity.d` and the disk's `/etc/verity.d` count. Sysexts merge after
+  confexts, so **for a sysext** one in `/etc/verity.d` must also be in the merged `/etc`, and the same file there: one that
+  a confext brings, replaces or hides does not count. If there are confexts but none is merged, none in `/etc` does.
+- As for systemd, a file in `/etc/verity.d` comes before the one of its name in `/usr/lib/verity.d`, even if it is no
+  certificate: give yours a name of its own.
+- An `/etc` that is another overlay or a tmpfs may be gone at the next start, so nothing in it counts.
+- **To take it back,** first remove what is signed for it: the items from the config, and their links in
+  `/var/lib/confexts` and `/var/lib/extensions`. One left there stops every extension of its kind at the next start. Then
+  remove the file, with the same command and `rm /etc/verity.d/my.crt` in place of `install` and `restorecon`, and restart.
 
 ### Kernel-bound sysexts
 
@@ -219,10 +248,11 @@ fails if there is no image for `K` or a check fails, does nothing if the link is
 minutes for a run in progress; for the running kernel it is `sync`. With no item named it does every kernel-bound one.
 
 systemd-sysext dissects every image linked in `/var/lib/extensions` under the machine's image policy and
-`/usr/lib/verity.d`, whatever its level, before it leaves those for other kernels out, and one it refuses stops the
+certificates, whatever its level, before it leaves those for other kernels out, and one it refuses stops the
 whole merge. So an image is linked only if this machine takes it, and with `--trust-root DIR`, such as the staged
 deployment's root mounted read-only, only if the OS at `DIR` takes it too: its policy from `DIR`'s `sysext.conf`, and,
-in a mount namespace of its own, `DIR/usr/lib/verity.d` (or none, if it has none) in place of `/usr/lib/verity.d`. The
+in a mount namespace of its own, the certificates in `DIR/usr/lib/verity.d` and `DIR/etc/verity.d` in place of this
+machine's. One of your own in this machine's `/etc/verity.d` counts there only if `DIR/etc` has it too. The
 images kept for the running and other kernels are checked against `DIR` as well, as its boot dissects them too.
 Otherwise `fetch` fails, so the update can be held, and says to roll the trust first. `DIR`, its `usr/lib/verity.d`
 and `etc/systemd` must be root's and writable by root alone, the certificates must be its own (no links leading out),

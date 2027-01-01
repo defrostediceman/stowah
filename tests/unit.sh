@@ -311,6 +311,7 @@ fake systemd-dissect 'm=${*: -1} raw=${*: -2:1} n=t; [[ $1 != --umount ]] || { r
 [[ ${DISSECT_RC:-0} == 0 ]] || printf "%b\n" "${DISSECT_ERR-<27>$raw: Image does not match image policy.}" >&2
 exit "${DISSECT_RC:-0}"'
 fake unshare '[[ -z ${UNSHARE_RC:-} ]] || exit "$UNSHARE_RC"; shift 3; exec "$@"'
+fake mount :
 fake mountpoint '[[ ${*: -1} == */mnt.* && -e ${*: -1}/usr ]]'
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
@@ -414,7 +415,7 @@ fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 mkdir -p "$ext" && : > "$ext/t_1.raw"
 POLICY=root=signed+absent run sync > /dev/null
-ok "the check cannot run: the new image is left, said, & the run fails" "1 t_1.raw t_2.raw 1" "$(UNSHARE_RC=1 NEW=t_2.raw REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c 'could not be checked under' "$tmp/out")"
+ok "the check cannot run: the new image is left, said, & the run fails" "1 t_1.raw t_2.raw 2" "$(UNSHARE_RC=1 NEW=t_2.raw REFUSE='*t_2.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ") $(grep -c 'could not be checked under' "$tmp/out")"
 # what systemd says is a refusal is one; any other failure is not the image's doing
 for err in '<27>Failed to set up loopback device for x: No such device or address' \
     '<31>Validation of dm-verity signature failed via the kernel, trying userspace validation instead: Key was rejected by service\n<27>Failed to mount: No space left on device' \
@@ -441,13 +442,112 @@ printf '[sysext.t]\nsysupdate = "t"\n' | config
 mkdir -p "$ext" "$tmp/root/srv" && : > "$tmp/root/srv/x.raw" && ln -s ../../../srv/x.raw "$ext/x.raw"
 ok "a refused link to what is not the component's is left" "1 yes yes 1" "$(REFUSE='*x.raw' POLICY=root=signed+absent run sync) $([[ -L $ext/x.raw ]] && echo yes) $([[ -e $tmp/root/srv/x.raw ]] && echo yes) $(grep -c 'does not list .*x.raw as component t' "$tmp/out")"
 # a verity.d that is a link elsewhere is hidden too; one that is /usr/lib/verity.d is not
-fake mount :
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
 mkdir -p "$tmp/root/usr/lib/verity.d" "$tmp/root/srv/certs" "$tmp/root/run"
 ln -s ../srv/certs "$tmp/root/etc/verity.d"
 ln -s ../usr/lib/verity.d "$tmp/root/run/verity.d"
-ok "a linked /etc/verity.d is hidden, a /run/verity.d that is /usr/lib/verity.d is not" "0 1 0" "$(NEW=t_1.raw POLICY=root=signed+absent run sync) $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/etc/verity.d") $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/run/verity.d")"
+ok "the certificates that count are put over /usr/lib/verity.d, a linked /etc/verity.d is hidden, a /run/verity.d that is /usr/lib/verity.d is not" "0 1 1 0" "$(NEW=t_1.raw POLICY=root=signed+absent run sync) $(did "mount --bind -o ro .*/certs $tmp/root/usr/lib/verity.d") $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/etc/verity.d") $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/run/verity.d")"
+# what the policy took is checked again when a certificate goes
+fresh
+printf '[sysext.t]\nsysupdate = "t"\n' | config
+mkdir -p "$ext" "$tmp/root/usr/lib/verity.d" && : > "$ext/t_1.raw" && echo A > "$tmp/root/usr/lib/verity.d/a.crt"
+POLICY=root=signed+absent run sync > /dev/null
+ok "another certificate checks again" "0 1" "$(
+    : > "$LOG"
+    POLICY=root=signed+absent run sync > /dev/null
+    did 'systemd-dissect.* --mount'
+) $(
+    rm "$tmp/root/usr/lib/verity.d/a.crt"
+    POLICY=root=signed+absent run sync > /dev/null
+    did 'systemd-dissect.* --mount'
+)"
+
+# --- which certificates the next start trusts: NAME=TEXT of each, NAME= for one that only hides its namesake ---
+# /etc is on ETCFS. Given awk, a confext is merged on it, & umount shows the disk's: DISK in its place.
+fake stat '[[ $1 == -f ]] && echo "${ETCFS-ext2/ext3}" || exec /usr/bin/stat "$@"'
+fake umount 'rm -rf "$2" && mv "$DISK" "$2"'
+trusts() { # trusts KIND [TRUST]
+    rm -rf "$tmp/work" && mkdir "$tmp/work"
+    (
+        # shellcheck source=/dev/null
+        . "$stowah"
+        next_certs "$tmp/root" "$1" "${2:-}" "$(id -u)" "$tmp/work" || echo failed
+        cd "$tmp/work/certs" && for f in *; do printf '%s=%s ' "$f" "$(< "$f")"; done
+    ) 2>&1 | sed 's/ $//'
+}
+certs() { # certs DIR NAME=TEXT...
+    local c d=$1
+    mkdir -p "$d"
+    for c in "${@:2}"; do echo "${c#*=}" > "$d/${c%%=*}"; done
+}
+etc=$tmp/root/etc/verity.d usr=$tmp/root/usr/lib/verity.d DISK=$tmp/disk
+export DISK
+fresh
+ok "no certificate anywhere" "|" "$(trusts confext)|$(trusts sysext)"
+certs "$usr" a.crt=A
+certs "$etc" b.crt=B b.key=K
+certs "$tmp/root/run/verity.d" r.crt=R
+ok "the image's & the disk's, not /run's, nor a key beside it" "a.crt=A b.crt=B|a.crt=A b.crt=B" "$(trusts confext)|$(trusts sysext)"
+for fs in overlayfs tmpfs ""; do
+    ok "an /etc on '$fs', which may not last: not its" "a.crt=A|a.crt=A b.crt=" "$(ETCFS=$fs trusts confext)|$(ETCFS=$fs trusts sysext)"
+done
+mkdir -p "$tmp/root/var/lib/confexts" && : > "$tmp/root/var/lib/confexts/x.raw"
+ok "a confext waits to be merged: a sysext cannot count on /etc" "a.crt=A b.crt=B|a.crt=A b.crt=" "$(trusts confext)|$(trusts sysext)"
+fresh
+certs "$usr" a.crt=A same.crt=S
+certs "$etc" a.crt=X w.crt=W
+ln -s /etc/hostname "$etc/l.crt" && ln -s ../../usr/lib/verity.d/same.crt "$etc/same.crt" && ln -s /dev/null "$etc/n.crt" && mkdir "$etc/d.crt"
+chmod g+w "$etc/w.crt"
+ok "/etc's comes before the image's of its name; a link, a folder or one others can write does not count" "a.crt=X d.crt= l.crt= n.crt= same.crt=S w.crt=" "$(trusts confext)"
+ln "$etc/a.crt" "$etc/hard link.crt"
+ok "a hard link is the same file, & a name may hold spaces" "a.crt=X d.crt= hard link.crt=X l.crt= n.crt= same.crt=S w.crt=" "$(trusts confext)"
+rm "$etc/hard link.crt"
+chmod o+w "$etc"
+ok "nor does any in a folder others can write" "a.crt= d.crt= l.crt= n.crt= same.crt=S w.crt=" "$(trusts confext)"
+fresh
+certs "$etc" b.crt=B
+mv "$etc" "$tmp/root/etc/elsewhere" && ln -s elsewhere "$etc"
+ok "nor one in a folder that is a link" "b.crt=" "$(trusts confext)"
+rm "$etc" && mv "$tmp/root/etc/elsewhere" "$etc"
+ok "another user's does not count" "b.crt=" "$(
+    id() { echo 54321; }
+    trusts confext
+)"
+# a merged confext: the disk's /etc is under it
+fake awk '[[ $* == */proc/self/mountinfo ]] || exec /usr/bin/awk "$@"'
+merged() { # merged NAME=TEXT... -- NAME=TEXT...: the disk's, then the merged /etc's
+    fresh
+    rm -rf "$DISK"
+    certs "$usr" a.crt=A
+    mkdir -p "$DISK"
+    while [[ $1 != -- ]]; do certs "$DISK/verity.d" "$1" && shift; done
+    shift
+    mkdir -p "$tmp/root/etc"
+    [[ $# == 0 ]] || certs "$etc" "$@"
+}
+both() { # the confexts' & the sysexts', from the same start
+    local c
+    merged "$@" && c=$(trusts confext) && merged "$@" && echo "$c|$(trusts sysext)"
+}
+ok "merged: one on the disk counts" "a.crt=A b.crt=B|a.crt=A b.crt=B" "$(both b.crt=B -- b.crt=B)"
+ok "one only in the writable layer or the confext does not" "a.crt=A|a.crt=A b.crt=" "$(both -- b.crt=B)"
+ok "one the confext replaces: not for a sysext" "a.crt=A b.crt=B|a.crt=A b.crt=" "$(both b.crt=B -- b.crt=C)"
+ok "one the writable layer removed: not for a sysext" "a.crt=A b.crt=B|a.crt=A" "$(both b.crt=B --)"
+ok "the confext hides the image's: not for a sysext" "a.crt=A|a.crt=" "$(both -- a.crt=X)"
+merged b.crt=B -- b.crt=B
+rm -r "$DISK"
+ok "the confext cannot be taken off: fails" 1 "$(trusts confext 2>&1 | grep -c '^failed')"
+rm "$tmp/bin/awk" "$tmp/bin/stat" "$tmp/bin/umount"
+# of another root, its own alone
+fresh
+certs "$usr" a.crt=A
+certs "$etc" b.crt=B
+rm -rf "$tmp/os"
+certs "$tmp/os/usr/lib/verity.d" c.crt=C
+certs "$tmp/os/etc/verity.d" d.crt=D
+ok "with --trust-root, that OS's own in /usr & /etc" "c.crt=C d.crt=D" "$(trusts sysext "$tmp/os")"
+
 # a policy file that cannot be read stops it, rather than reading as no policy
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config
@@ -570,14 +670,14 @@ export STOWAH_TRUST_OWNER
 STOWAH_TRUST_OWNER=$(id -u)
 MERGED=nvidia-1.0-1.x86_64 run sync > /dev/null
 : > "$LOG"
-ok "--trust-root: taken by both, linked" "0 yes 2 1 3" "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next") $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes) $(did "systemd-dissect --image-policy=$here --mount --read-only .*/nvidia-2.0-1.x86_64/[0-9a-f]*/new") $(did "systemd-dissect --image-policy=$there --mount --read-only .*/nvidia-2.0-1.x86_64/[0-9a-f]*/new") $(did "mount --bind -o ro $tmp/next/usr/lib/verity.d $tmp/root/usr/lib/verity.d")"
+ok "--trust-root: taken by both, linked" "0 yes 2 1 4" "$(run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next") $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes) $(did "systemd-dissect --image-policy=$here --mount --read-only .*/nvidia-2.0-1.x86_64/[0-9a-f]*/new") $(did "systemd-dissect --image-policy=$there --mount --read-only .*/nvidia-2.0-1.x86_64/[0-9a-f]*/new") $(did "mount --bind -o ro .*/certs $tmp/root/usr/lib/verity.d")"
 ok "signed only for the next OS: refused, nothing linked, & said to roll the trust" "1 no 1" "$(REFUSE_POLICY=$here run fetch --kernel 3.0-1.x86_64 --trust-root "$tmp/next") $([[ -e $ext/nvidia-3.0-1.x86_64.raw || -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no) $(grep -c 'roll the trust first' "$tmp/out")"
 ok "refused by the next OS: nothing linked" "1 no" "$(REFUSE_POLICY=$there run fetch --kernel 3.0-1.x86_64 --trust-root "$tmp/next") $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no)"
 ok "fetched before, refused by the next OS now: fails" 1 "$(REFUSE_POLICY=$there REFUSE_FOR='*/nvidia-2.0-1.x86_64/*' run fetch --kernel 2.0-1.x86_64 --trust-root "$tmp/next")"
 ok "the running kernel's, refused by the next OS: fails, as that boot dissects it too" "1 1" "$(REFUSE_POLICY=$there REFUSE_FOR='*/nvidia-1.0-1.x86_64/*' run fetch --kernel 3.0-1.x86_64 --trust-root "$tmp/next") $(grep -c 'kept for kernel 1.0-1.x86_64 is refused by' "$tmp/out")"
 mkdir -p "$tmp/bare"
 : > "$LOG"
-ok "a trust root with no verity.d: no certificate is trusted there" "0 4" "$(run fetch --kernel 4.0-1.x86_64 --trust-root "$tmp/bare") $(did "mount -t tmpfs -o ro,mode=0755 none $tmp/root/usr/lib/verity.d")"
+ok "a trust root with no verity.d: no certificate is trusted there" "0 6" "$(run fetch --kernel 4.0-1.x86_64 --trust-root "$tmp/bare") $(did "mount --bind -o ro .*/certs $tmp/root/usr/lib/verity.d")"
 # a kept link this machine refuses now is unlinked at sync, & recorded
 # a check of what is kept that cannot run, or a refusal that does not come again, unlinks nothing
 ok "sync: the check of what is kept cannot run: kept, said, the run fails" "1 yes 1" "$(UNSHARE_RC=1 MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes) $(grep -c 'kept for kernel 2.0-1.x86_64 could not be checked' "$tmp/out")"
