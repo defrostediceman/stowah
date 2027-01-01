@@ -209,9 +209,55 @@ ok "one signed for another is refused before it is tried" "1 one" "$(run sync) $
 ok "by the image policy" 1 "$(grep -c 'under the image policy of this machine' out)"
 ok "& the good one stays merged" 0 "$(stowah status confext.sig | grep -c 'NOT MERGED')"
 cp other.crt /etc/verity.d/
-ok "one trusted only in /etc/verity.d, which the boot has not, is refused" "1 one" "$(run sync) $(sig)"
+ok "one trusted only in the writable layer, which the boot has not, is refused" "1 one" "$(run sync) $(sig)"
 ok "though systemd would merge it now" yes "$(mkdir -p m2 && systemd-dissect --image-policy=root=signed+absent --mount --read-only sig.raw m2 > /dev/null 2>&1 && systemd-dissect --umount m2 && echo yes)"
-rm /etc/systemd/confext.conf.d/70-signed.conf /etc/verity.d/other.crt
+rm /etc/verity.d/other.crt
+# on_disk COMMAND...: with the disk's /etc, which a merged confext covers, in sight, as the README says
+on_disk() { unshare -m sh -c '[ "$(findmnt -nro SOURCE,FSTYPE --mountpoint /etc | tail -n1)" != "confext overlay" ] || umount -l /etc; "$@"' - "$@"; }
+restart() { # as a start does: nothing merged, then the confexts
+    systemd-confext unmerge > /dev/null 2>&1
+    systemd-confext refresh > /dev/null 2>&1
+}
+# what the tests wrote so far is in the writable layer: bring it to the /etc under it
+cp -aT /etc /var/tmp/etc && rm -r /var/tmp/etc/sig.txt /var/tmp/etc/extension-release.d
+systemd-confext unmerge > /dev/null 2>&1
+rm -rf /var/lib/extensions.mutable/etc
+cp -aT /var/tmp/etc /etc && cp other.crt /etc/verity.d/
+ok "on an /etc that is an overlay, which may not last, it is refused" "1 none" "$(run sync) $(sig)"
+# from here on /etc is a disk's, as on a real machine
+cp other.crt /var/tmp/etc/verity.d/ && mount --bind /var/tmp/etc /etc
+ok "a certificate on the disk, nothing merged: taken" "0 evil" "$(run sync) $(sig)"
+publish_signed sig two other
+ok "& with a confext merged" "0 two" "$(run sync) $(sig)"
+restart
+ok "& the next start merges it" two "$(sig)"
+on_disk rm /etc/verity.d/other.crt
+restart
+ok "without it, the start would not" none "$(sig)"
+publish_signed sig three other
+ok "nor does stowah take the next one" "1 none" "$(run sync) $(sig)"
+cp other.key /etc/verity.d/other.crt
+head -c 999 /dev/urandom > /etc/verity.d/junk.crt
+ok "a private key & rubbish there are no certificates" "1 none" "$(run sync) $(sig)"
+cp trusted.crt /etc/verity.d/mine.crt
+ok "another certificate does not help" "1 none" "$(run sync) $(sig)"
+install -m 666 other.crt /etc/verity.d/other.crt
+ok "one others can write does not count" "1 none" "$(run sync) $(sig)"
+chmod 644 /etc/verity.d/other.crt && chown 1 /etc/verity.d
+ok "nor does one in a folder that is not root's" "1 none" "$(run sync) $(sig)"
+chown 0 /etc/verity.d
+ok "the right one counts, with rubbish beside it" "0 three" "$(run sync) $(sig)"
+# /etc's comes before the image's of the same name
+publish_signed sig four trusted
+ln -s /dev/null /etc/verity.d/trusted.crt
+on_disk ln -s /dev/null /etc/verity.d/trusted.crt
+on_disk rm /etc/verity.d/mine.crt
+ok "one of the image's that the disk's /etc hides does not count" "1 three" "$(run sync) $(sig)"
+ok "as systemd has it" no "$(on_disk systemd-dissect --image-policy=root=signed+absent --mount --read-only sig.raw m2 > /dev/null 2>&1 && echo yes || echo no)"
+systemd-confext unmerge > /dev/null 2>&1
+rm -rf /etc/verity.d /var/lib/extensions.mutable/etc/verity.d
+ok "with that gone, it does" "0 four" "$(run sync) $(sig)"
+rm /etc/systemd/confext.conf.d/70-signed.conf
 
 # --- a kernel-bound sysext: the running kernel's merges, the next kernel's waits beside it ---
 # The host's os-release says the running kernel, as a base that sets SYSEXT_LEVEL does; the images name the host's ID,
@@ -298,6 +344,17 @@ systemd-sysext unmerge > /dev/null 2>&1
 rm /usr/lib/verity.d/both.crt
 ok "a kept image this machine no longer takes is unlinked at sync" "0 no running" "$(run sync sysext.drv) $([[ -L /var/lib/extensions/drv-97.0-1.test.raw ]] && echo yes || echo no) $(drv)"
 ok "& status says so" 1 "$(stowah status sysext.drv | grep -c '(97.0-1.test) *UNLINKED')"
+# for a sysext a certificate in /etc counts if the disk's /etc & the merged one both have it
+systemd-confext refresh > /dev/null 2>&1
+mkdir -p /etc/verity.d && cp other.crt /etc/verity.d/
+publish_kernel_signed "$k" own other
+ok "a sysext signed for one only in the writable layer: refused" "1 running" "$(run sync sysext.drv) $(drv)"
+on_disk mkdir -p /etc/verity.d
+on_disk cp "$work/other.crt" /etc/verity.d/
+ok "for one on the disk too: merged" "0 own" "$(run sync sysext.drv) $(drv)"
+publish_kernel_signed "$k" own2 other
+rm /etc/verity.d/other.crt
+ok "for one the writable layer hides: refused" "1 own" "$(run sync sysext.drv) $(drv)"
 systemd-sysext unmerge > /dev/null 2>&1
 rm /usr/lib/systemd/sysext.conf.d/60-signed.conf
 rm -f /var/lib/extensions/drv-*.raw /etc/os-release

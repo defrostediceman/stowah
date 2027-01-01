@@ -19,7 +19,8 @@ usage: stowah COMMAND [-c FILE] [--kernel K [--trust-root DIR]] [ITEM...]
   fetch     --kernel K: fetch, check & put in place a kernel-bound sysext for kernel K, to merge
             when K boots: nothing is merged or run now (for K, the running kernel: sync). With
             --trust-root DIR, such as the staged OS's root, it is checked against DIR's image policy
-            & DIR's /usr/lib/verity.d, which that boot will use, not this one's
+            & the certificates in DIR's /usr/lib/verity.d & /etc/verity.d, which that boot will use,
+            not this one's
   embed     copy the listed container images into an OS image being built
   status    show what is installed
   check     check the config & print it, one setting a line
@@ -341,39 +342,84 @@ sig_root_hash() {
     return 0
 }
 
-# Mount RAW under POLICY trusting only the certificates of /usr/lib/verity.d, as the merge in the initramfs does:
-# the ones in /etc, /run & /usr/local are not there. With TRUST, the root of another OS, its /usr/lib/verity.d is
-# trusted instead, as that OS's boot will. policy_trusted KIND NAME RAW POLICY [TRUST] [ROOTHASH]
+# The certificates in OS/etc/verity.d, copied to OUT. One that must not be trusted (a link, not OWNER's, or writable by
+# others) is an empty file there: systemd still prefers it to the one of its name in /usr. etc_certs OS OWNER OUT
+etc_certs() {
+    local d=$1/etc/verity.d f n
+    mkdir "$3" || return 1
+    for f in "$d"/*.crt; do
+        n=${f##*/}
+        if [[ $(find "$1/etc" "$d" -maxdepth 0 -type d -user "$2" ! -perm /022 -printf x) == xx &&
+            -n $(find "$f" -maxdepth 0 -type f -user "$2" ! -perm /022) ]] ||
+            { [[ -f $f ]] && cmp -s "$f" "$1/usr/lib/verity.d/$n"; }; then
+            cp "$f" "$3/$n" 2> /dev/null && continue
+        fi
+        : > "$3/$n" || return 1
+    done
+}
+
+# Make WORK a tmpfs & WORK/certs the certificates the next start checks a KIND by: those in /usr/lib/verity.d & in the
+# /etc/verity.d on the disk. Confexts are merged before sysexts, so for a sysext one in /etc must be in the merged /etc
+# too, & the same. With TRUST, the root of another OS, those are its own. Run it in a mount namespace of its own: it
+# takes a merged confext off /etc, as the disk's is under it. next_certs ROOT KIND TRUST OWNER WORK
+next_certs() {
+    local root=$1 kind=$2 os=${3:-$1} owner=$4 work=$5 f n sure=yes
+    mount -t tmpfs -o mode=0700 none "$work" && mkdir "$work/certs" || return 1
+    for f in "$os"/usr/lib/verity.d/*.crt; do cp "$f" "$work/certs/" 2> /dev/null; done
+    if [[ -n $3 ]]; then
+        etc_certs "$os" "$owner" "$work/etc" || return 1
+    else
+        etc_certs "$root" "$owner" "$work/merged" || return 1
+        if awk -v m="$root/etc" '$5 == m && / - overlay confext / { f = 1 } END { exit !f }' /proc/self/mountinfo; then
+            umount -l "$root/etc" || return 1
+        elif [[ $kind == sysext && -n $(echo "$root"/{var,usr}/lib/confexts/*) ]]; then
+            sure=no # what the next start merges into /etc is not there to see
+        fi
+        # Any other overlay, or a tmpfs, may be gone at the next start
+        case $(stat -f -c %T "$root/etc") in overlayfs | tmpfs | ramfs | "") sure=no ;; esac
+        if [[ $sure == yes ]]; then etc_certs "$root" "$owner" "$work/etc"; else mkdir "$work/etc"; fi || return 1
+        if [[ $kind == sysext ]]; then
+            for f in "$work"/merged/*; do
+                n=${f##*/}
+                cmp -s "$f" "$work/etc/$n" || cmp -s "$f" "$work/certs/$n" || : > "$f"
+            done
+            rm -r "${work:?}/etc" && mv "$work/merged" "$work/etc" || return 1
+        fi
+    fi
+    for f in "$work"/etc/*; do cp "$f" "$work/certs/" || return 1; done
+}
+
+# Mount RAW under POLICY trusting only the certificates of next_certs, as the next start will, or with TRUST, the root of
+# another OS, as that OS's will. policy_trusted KIND NAME RAW POLICY [TRUST] [ROOTHASH]
 policy_trusted() (
     kind=$1 name=$2 raw=$3 policy=$4 trust=${5:-} roothash=${6:-} rc=0 out="" errors=""
-    hint="(is it signed for a certificate the machine ships?)"
+    hint="(is it signed for a certificate there?)"
     [[ -z $trust ]] || hint="(does that OS trust its certificate?)"
     # 0: taken; 3: systemd-dissect refused it; 2: it could not be tried, which says nothing of the image
     probe=$(mktemp -d "$STATE/mnt.XXXXXX") || {
         log "$kind.$name: cannot make a mount point to check it"
         exit 2
     }
-    trap 'rmdir "$probe" 2> /dev/null || true' EXIT
+    trap 'rm -rf --one-file-system "$probe"' EXIT
     # shellcheck disable=SC2016 # expanded by the inner shell, from its arguments
-    out=$(unshare --mount --propagation private bash -c '
+    out=$(unshare --mount --propagation private bash -O nullglob -c "$(declare -f etc_certs next_certs)"'
         command -v systemd-dissect > /dev/null && command -v timeout > /dev/null || exit 2
-        usr=$(realpath -m "$1/usr/lib/verity.d")
-        # the certificates of the OS that will boot it: its own, or none
-        if [[ -n $5 ]]; then
-            mkdir -p "$usr" 2> /dev/null || [[ -d $usr ]] || exit 2
-            if [[ -d $5/usr/lib/verity.d ]]; then
-                mount --bind -o ro "$5/usr/lib/verity.d" "$usr" || exit 2
+        next_certs "$1" "$8" "$5" "$9" "$4" && mkdir "$4/mnt" || exit 2
+        usr=$(realpath -m "$1/usr/lib/verity.d") at=""
+        [[ -z $5 ]] || mkdir -p "$usr" 2> /dev/null || [[ -d $usr ]] || exit 2
+        # in place of the first of these there is, & the others hidden
+        for d in "$usr" "$1"/etc/verity.d "$1"/run/verity.d "$1"/usr/local/lib/verity.d; do
+            [[ -d $d && $(realpath -m "$d") != "$at" ]] || continue
+            if [[ -z $at ]]; then
+                at=$(realpath -m "$d")
+                mount --bind -o ro "$4/certs" "$at" || exit 2
             else
-                mount -t tmpfs -o ro,mode=0755 none "$usr" || exit 2
+                mount -t tmpfs -o ro,mode=0755 none "$d" || exit 2
             fi
-        fi
-        for d in "$1"/etc/verity.d "$1"/run/verity.d "$1"/usr/local/lib/verity.d; do
-            [[ -d $d && $(realpath -m "$d") != "$usr" ]] || continue
-            mount -t tmpfs -o ro,mode=0755 none "$d" || exit 2
         done
         # each line says its level; nothing to answer a password prompt, & a bound on how long it may take
         SYSTEMD_LOG_LEVEL=debug SYSTEMD_LOG_TARGET=console-prefixed timeout -k 10 "$7" \
-            systemd-dissect ${2:+--image-policy="$2"} ${6:+--root-hash="$6"} --mount --read-only "$3" "$4" < /dev/null || {
+            systemd-dissect ${2:+--image-policy="$2"} ${6:+--root-hash="$6"} --mount --read-only "$3" "$4/mnt" < /dev/null || {
             r=$?
             # 1 is what it exits with for an image it will not mount; anything else, a timeout too, is its own trouble
             [[ $r == 1 ]] && exit 4
@@ -381,8 +427,8 @@ policy_trusted() (
             exit 2
         }
         # the namespace takes the mount down with it
-        systemd-dissect --umount "$4" > /dev/null 2>&1 || true' \
-        - "$ROOT" "$policy" "$raw" "$probe" "$trust" "$roothash" "$DISSECT_TIMEOUT" 2>&1 > /dev/null) || rc=$?
+        systemd-dissect --umount "$4/mnt" > /dev/null 2>&1 || true' \
+        - "$ROOT" "$policy" "$raw" "$probe" "$trust" "$roothash" "$DISSECT_TIMEOUT" "$kind" "${STOWAH_TRUST_OWNER:-0}" 2>&1 > /dev/null) || rc=$?
     # A refusal is only what systemd says, as an error, is one; anything else (no loop device, no memory, udev) is not
     # the image's doing. Its debug lines say much on the way that it then gets past, so only errors count.
     if [[ $rc == 5 ]]; then
@@ -397,7 +443,7 @@ policy_trusted() (
     case $rc in
         0) ;;
         3)
-            log "$kind.$name: refused under the image policy of ${trust:-this machine}${policy:+, $policy,} trusting only ${trust:-}/usr/lib/verity.d, as ${trust:+its }boot does $hint"
+            log "$kind.$name: refused under the image policy of ${trust:-this machine}${policy:+, $policy,} trusting only $trust/usr/lib/verity.d & the disk's $trust/etc/verity.d, as ${trust:+its }boot does $hint"
             exit 3
             ;;
         *)
@@ -405,6 +451,16 @@ policy_trusted() (
             exit 2
             ;;
     esac
+)
+
+# A sum of the certificates the next start checks a KIND by
+trusted_sum() (
+    probe=$(mktemp -d "$STATE/mnt.XXXXXX") || exit 1
+    trap 'rm -rf --one-file-system "$probe"' EXIT
+    # shellcheck disable=SC2016 # expanded by the inner shell, from its arguments
+    unshare --mount --propagation private bash -O nullglob -c "$(declare -f etc_certs next_certs)"'
+        next_certs "$1" "$2" "" "$3" "$4" && cd "$4/certs" && sha256sum -- /dev/null *' \
+        - "$ROOT" "$1" "${STOWAH_TRUST_OWNER:-0}" "$probe" | sha
 )
 
 # policy_trusted, & a refusal tried once more, as a loop device or udev can fail for a moment: what a refusal removes
@@ -568,7 +624,8 @@ sync_sysupdate() {
             printf '%s\n' "$policy"
             systemd-dissect --version 2> /dev/null | head -n1 || true
             cat -- "$ROOT/usr/lib/os-release" 2> /dev/null || true
-            for f in "$ROOT"/usr/lib/verity.d/*; do cat -- "$f" 2> /dev/null || true; done
+            # when they cannot be told, a stamp that never comes again: all is checked
+            trusted_sum "$kind" || echo "$EPOCHREALTIME"
         } | sha)
         if [[ -f $approved && $(head -n1 "$approved") == "$stamp" ]]; then
             while IFS= read -r id; do ok[$id]=1; done < <(tail -n +2 "$approved")
