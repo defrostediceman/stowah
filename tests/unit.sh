@@ -125,12 +125,17 @@ web
 e=$tmp/root/usr/lib/stowah/container/web
 mkdir -p "$e"
 echo '{}' > "$e/manifest.json"
+ok "no embedded reference: pull" "0 1" "$(run sync) $(did 'podman pull')"
+ok "embed records the reference" "0 docker.io/a/web:1" "$(run embed) $(cat "$e/reference")"
+: > "$LOG"
 run sync > /dev/null
 ok "embedded: copied, not pulled" "1 0" "$(did "skopeo copy -q --preserve-digests dir:$e containers-storage:docker.io/a/web:1") $(did 'podman pull')"
 : > "$LOG"
 echo "sha256:$(sha256sum < "$e/manifest.json" | cut -d' ' -f1)" > "$tmp/root/digest"
 run sync > /dev/null
 ok "embedded: same digest is left alone" 0 "$(did 'skopeo copy')"
+sed -i 's/web:1/web:2/' "$tmp/root/etc/stowah/config.toml"
+ok "changed reference: pull the configured image" "0 1" "$(run sync) $(did 'podman pull .*docker.io/a/web:2')"
 fresh
 {
     printf '[container.one]\nimage = "docker.io/a/1"\nuser = "%s"\n' "$ME"

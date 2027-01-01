@@ -183,7 +183,7 @@ sync_container() {
     unit=$(get "container.$name" unit)
     [[ $user == root ]] || manager=(systemctl --user)
     old=$(container_id "$user" "$image")
-    if [[ -d $EMBEDDED/$name ]]; then
+    if [[ -f $EMBEDDED/$name/reference && $(< "$EMBEDDED/$name/reference") == "$image" ]]; then
         # Compare digests, not names: an OS update or rollback changes the copy behind one name.
         want=sha256:$(sha < "$EMBEDDED/$name/manifest.json")
         have=$(as_user "$user" podman image inspect --format '{{.Digest}}' "$image" 2> /dev/null || true)
@@ -221,6 +221,7 @@ embed_container() {
     image=$(get "container.$name" image)
     mkdir -p "$EMBEDDED"
     skopeo copy -q --preserve-digests "docker://$image" "dir:$EMBEDDED/$name"
+    echo "$image" > "$EMBEDDED/$name/reference"
     log "container.$name: embedded $image"
 }
 
