@@ -498,7 +498,6 @@ activate() {
     else
         [[ $rc != 0 ]] || rc=1
         go_back "$item" "$trial"
-        reload_old "$item"
     fi
     trap - TERM INT HUP
     return "$rc"
@@ -508,10 +507,9 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
     rm -f "$2"
     "systemd-${1%%.*}" refresh >&2 || log "$1: the refresh after going back failed too"
     log "$1: went back to what was there before"
+    # The check may have loaded the trial settings before it failed or was stopped.
+    if is_merged "$1"; then run_check "$1" || true; fi
 }
-
-# The check may also load the settings into what is running, so load the old ones again.
-reload_old() { if is_merged "$1"; then run_check "$1" || true; fi; }
 
 # The files systemd-sysupdate has installed for COMPONENT, one a line, as it lists them: an image it cannot tell
 # is never trusted to be the component's.
@@ -701,7 +699,6 @@ sync_extension() {
     # Left by a run that was killed
     if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then
         go_back "$item" "$trial"
-        reload_old "$item"
     fi
     digest=$(remote_digest "$item")
     version=$dir/$digest
