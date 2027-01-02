@@ -171,8 +171,8 @@ An extension can replace any file in `/etc` or `/usr`, so a new version is kept 
   block every login; a label it does not know (built for a newer base) is refused the same way;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
 - `/etc` is still writable, if it was before;
-- a confext leaves `/etc/stowah/config.toml`, if there is one, as this stowah can read it. One with a setting only a newer
-  stowah knows goes in once the machine has that;
+- stowah can still read `/etc/stowah/config.toml`, if there is one. A confext whose config uses a setting that only a
+  newer stowah knows goes in once the machine has that stowah;
 - `check` succeeds within five minutes.
 
 Until then it is merged from `/run`, which a reboot clears, so a crash or power cut comes back up on the version before.
