@@ -84,7 +84,7 @@ test:
     tests=$({{ quote(just_executable()) }} join-tests unit)
     podman build -q -t localhost/stowah-test-system --target system tests > /dev/null
     podman run --rm -i --network=none --userns=keep-id --security-opt label=disable -v "$PWD:/src:ro" -w /src localhost/stowah-test-system \
-        bash -c 'cat > /tmp/unit.sh && exec bash /tmp/unit.sh < /dev/null' <<< "$tests"
+        bash -c 'cat > /tmp/unit.sh && [[ -s /tmp/unit.sh ]] && exec bash /tmp/unit.sh < /dev/null' <<< "$tests"
 
 # Real signatures, registry & systemd, in a throwaway container: needs sudo
 [script]
@@ -102,7 +102,7 @@ test-system:
         -v /var/tmp -v /var/lib/extensions.mutable localhost/stowah-test-system > /dev/null
     "${podman[@]}" run -d --name "$n-reg" --network "container:$n" localhost/stowah-test-registry > /dev/null
     "${podman[@]}" exec "$n" systemctl is-system-running --wait > /dev/null || true
-    "${podman[@]}" exec -i "$n" bash -c 'cat > /system.sh && exec bash /system.sh < /dev/null' <<< "$tests"
+    "${podman[@]}" exec -i "$n" bash -c 'cat > /system.sh && [[ -s /system.sh ]] && exec bash /system.sh < /dev/null' <<< "$tests"
 
 # Install to PREFIX
 install prefix="/usr":
