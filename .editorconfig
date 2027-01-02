@@ -5,7 +5,7 @@ end_of_line = lf
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-# shfmt reads these too
+# shfmt reads these too. `just lint` gives the shell inside a recipe the name RECIPE.sh
 [{stowah,*.sh}]
 indent_style = space
 indent_size = 4
