@@ -178,6 +178,12 @@ Until then it is merged from `/run`, which a reboot clears, so a crash or power 
 `check` then runs again, to load the old ones. One that failed `check`, or that you rolled back, is held back until a newer one
 is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
 
+Each sync also checks the version in place again, as the certificates or the policy may have changed. If the next start
+would refuse it, stowah says so, fails the run and shows it in `status`, but leaves it in place: a confext may hold
+the machine's network or sign-in. Fix it before a restart, which would merge no extension of its kind: trust its
+certificate again, publish a version that passes, or remove the item and its link. Until then systemd may refuse
+updates of the others of its kind too; they are tried again on the next run.
+
 With `sysupdate`, systemd-sysupdate does the fetching, verifying and cleaning up. On a machine that sets an image
 policy, stowah then mounts every image in `/var/lib/extensions` (or `/var/lib/confexts`, and in `NAME.raw.v` directories
 there), whatever its name, under that policy, as above, until the policy has taken it, and takes out one the policy
@@ -219,6 +225,8 @@ sudo unshare -m sh -c 'umount -l /etc && install -Dm 644 my.crt /etc/verity.d/my
 - As for systemd, a file in `/etc/verity.d` comes before the one of its name in `/usr/lib/verity.d`, even if it is no
   certificate: give yours a name of its own.
 - An `/etc` that is another overlay or a tmpfs may be gone at the next start, so nothing in it counts.
+- If one in `/etc` is left out only as the next start may not have it (no confext is merged, or `/etc` is such an overlay),
+  nothing new is let in by it, but what is in place is not taken for refused: it stays, and the run fails.
 - **When none fits,** stowah says so, and names what in `/etc/verity.d` does not count because of its owner or mode. The
   lines of systemd before it may say `Device or resource busy`: that is how a kernel built without
   `CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG` shows it. Nothing is in use, and stowah takes it for the refusal it is.
