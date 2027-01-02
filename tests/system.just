@@ -377,6 +377,26 @@ trust-root:
         systemd-sysext refresh --always-refresh=yes > /dev/null 2>&1
         echo $?
     ) $(drv)"
+    # the kept image's partition really in use, by a program that holds it while systemd-dissect runs
+    mkdir held && cat > held/systemd-dissect << 'HELD'
+    #!/bin/bash
+    raw=${*: -2:1}
+    [[ " $* " == *" --mount "* && $raw == */drv-97.0-1.test.raw ]] || exec /usr/bin/systemd-dissect "$@"
+    loop=$(losetup --find --show --partscan --read-only "$raw")
+    for _ in {1..100}; do
+        [[ -b ${loop}p1 ]] && break
+        sleep 0.1
+    done
+    python3 -c 'import os, subprocess, sys
+    os.open(sys.argv[1], os.O_RDONLY | os.O_EXCL)
+    sys.exit(subprocess.call(sys.argv[2:]))' "${loop}p1" /usr/bin/systemd-dissect "${@:1:$#-2}" "$loop" "${@: -1}"
+    rc=$?
+    losetup --detach "$loop"
+    exit $rc
+    HELD
+    chmod +x held/systemd-dissect
+    ok "a busy device is no refusal: what is kept stays" "1 yes" "$(PATH=$work/held:$PATH run sync sysext.drv) $([[ -L /var/lib/extensions/drv-97.0-1.test.raw ]] && echo yes || echo no)"
+    ok "& it was busy" yes "$(grep -q 'Failed to decrypt/set up image: Device or resource busy' out && grep -q 'kept for kernel 97.0-1.test could not be checked' out && echo yes)"
     # the machine stops trusting what a kept link is signed for: unlinked at the next sync, which goes on
     systemd-sysext unmerge > /dev/null 2>&1
     rm /usr/lib/verity.d/both.crt

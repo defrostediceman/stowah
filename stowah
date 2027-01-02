@@ -362,7 +362,8 @@ etc_certs() {
         if [[ $(find "$1/etc" "$d" -maxdepth 0 -type d -user "$2" ! -perm /022 -printf x) == xx &&
             -n $(find "$f" -maxdepth 0 -type f -user "$2" ! -perm /022) ]] ||
             { [[ -f $f ]] && cmp -s "$f" "$1/usr/lib/verity.d/$n"; }; then
-            cp "$f" "$3/$n" 2> /dev/null && continue
+            cp "$f" "$3/$n" 2> /dev/null || return 1
+            continue
         fi
         : > "$3/$n" || return 1
     done
@@ -382,7 +383,10 @@ loose_certs() {
 next_certs() {
     local root=$1 kind=$2 os=${3:-$1} owner=$4 work=$5 f n sure=yes
     mount -t tmpfs -o mode=0700 none "$work" && mkdir "$work/certs" || return 1
-    for f in "$os"/usr/lib/verity.d/*.crt; do cp "$f" "$work/certs/" 2> /dev/null; done
+    for f in "$os"/usr/lib/verity.d/*.crt; do
+        # one missing here would look untrusted; a link to nothing is none for systemd either
+        cp "$f" "$work/certs/" 2> /dev/null || [[ ! -f $f ]] || return 1
+    done
     if [[ -n $3 ]]; then
         etc_certs "$os" "$owner" "$work/etc" || return 1
     else
@@ -394,6 +398,7 @@ next_certs() {
         fi
         # Any other overlay, or a tmpfs, may be gone at the next start
         case $(stat -f -c %T "$root/etc") in overlayfs | tmpfs | ramfs | "") sure=no ;; esac
+        [[ $sure == yes || -z $(echo "$work"/merged/*) ]] || : > "$work/unsure" # one is left out that the next start may have
         if [[ $sure == yes ]]; then etc_certs "$root" "$owner" "$work/etc"; else mkdir "$work/etc"; fi || return 1
         if [[ $kind == sysext ]]; then
             for f in "$work"/merged/*; do
@@ -410,7 +415,7 @@ next_certs() {
 # another OS, as that OS's will. policy_trusted KIND NAME RAW POLICY [TRUST] [ROOTHASH]
 policy_trusted() (
     kind=$1 name=$2 raw=$3 policy=$4 trust=${5:-} roothash=${6:-} rc=0 out="" errors="" todo="" loose="" under=""
-    hint="(is it signed for a certificate there?)"
+    verity=$ROOT/sys/module/dm_verity/parameters hint="(is it signed for a certificate there?)"
     [[ -z $trust ]] || hint="(does that OS trust its certificate?)"
     # 0: taken; 3: systemd-dissect refused it; 2: it could not be tried, which says nothing of the image
     probe=$(mktemp -d "$STATE/mnt.XXXXXX") || {
@@ -423,6 +428,7 @@ policy_trusted() (
         command -v systemd-dissect > /dev/null && command -v timeout > /dev/null || exit 2
         next_certs "$1" "$8" "$5" "$9" "$4" && mkdir "$4/mnt" || exit 2
         loose_certs "${5:-$1}" "$9" | sed "s/^/loose: /" >&2 # before they are hidden
+        [[ ! -e $4/unsure ]] || echo "unsure: " >&2
         usr=$(realpath -m "$1/usr/lib/verity.d") at=""
         [[ -z $5 ]] || mkdir -p "$usr" 2> /dev/null || [[ -d $usr ]] || exit 2
         # in place of the first of these there is, & the others hidden
@@ -456,20 +462,26 @@ policy_trusted() (
         rc=2
         errors=$(awk 'match($0, /^<[0-9]+>/) && substr($0, 2, RLENGTH - 2) % 8 <= 3' <<< "$out")
         grep -qE '^<[0-9]+>(.*: Image does not match image policy\.|Image lacks recognized signature\.|Unlocking of Verity/LUKS volumes not permitted by policy\.)$' <<< "$errors" && rc=3
-        # No certificate fits. A kernel that cannot check signatures itself refuses them as invalid, which libcryptsetup
+        # No certificate fits. A kernel built without the check of signatures refuses each as invalid, which libcryptsetup
         # takes for a device in use: then systemd ends with "busy" instead.
         if grep -qE '^<[0-9]+>Image lacks recognized signature\.$' <<< "$errors" ||
             { grep -qE '^<[0-9]+>Failed to decrypt/set up image: Device or resource busy$' <<< "$errors" &&
                 grep -qE "^<[0-9]+>Activation of signed Verity volume worked neither via the kernel nor in userspace, can't activate\.$" <<< "$out" &&
                 ! grep -q 'without validating signature is permitted by policy' <<< "$out"; }; then
             hint="(no certificate that counts there fits its signature)"
+            # Device in use or not, systemd has then held the signature against the certificates itself. Only a kernel
+            # with that check could still know it, & one without has no require_signatures: there it is a refusal. But not
+            # if systemd did not look, could not read a certificate, or found the right one in another of its tries.
+            [[ -e $verity/prefetch_cluster && ! -e $verity/require_signatures ]] &&
+                grep -qE '^<[0-9]+>(No userspace dm-verity certificates found|Userspace PKCS#7 validation failed)' <<< "$out" &&
+                ! grep -qE "^unsure: |^<[0-9]+>(Userspace PKCS#7 validation succeeded|Failed to open '.*\.crt')" <<< "$out" && rc=3
             todo="if you trust who signed it, add that certificate to the disk's $trust/etc/verity.d"
             loose=$(sed -n 's/^loose: //p' <<< "$out" | paste -sd ' ')
             [[ -z $loose ]] || todo="not root's, or others can write to it, so it does not count: $loose. If that holds the right certificate, chown it root:root & chmod it go-w. Or $todo"
             todo+="; see \"Your own extensions on somebody else's image\" in the README"
         fi
     fi
-    out=$(sed '/^loose: /d' <<< "$out")
+    out=$(sed -E '/^(loose|unsure): /d' <<< "$out")
     [[ $rc == 0 ]] || tail -n 20 <<< "$out" >&2
     under="under the image policy of ${trust:-this machine}${policy:+, $policy,} trusting only $trust/usr/lib/verity.d & the disk's $trust/etc/verity.d, as ${trust:+its }boot does $hint"
     case $rc${todo:+todo} in

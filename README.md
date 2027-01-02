@@ -221,7 +221,7 @@ sudo unshare -m sh -c 'umount -l /etc && install -Dm 644 my.crt /etc/verity.d/my
 - An `/etc` that is another overlay or a tmpfs may be gone at the next start, so nothing in it counts.
 - **When none fits,** stowah says so, and names what in `/etc/verity.d` does not count because of its owner or mode. The
   lines of systemd before it may say `Device or resource busy`: that is how a kernel built without
-  `CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG` shows it. Nothing is in use.
+  `CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG` shows it. Nothing is in use, and stowah takes it for the refusal it is.
 - **To take it back,** first remove what is signed for it: the items from the config, and their links in
   `/var/lib/confexts` and `/var/lib/extensions`. One left there stops every extension of its kind at the next start. Then
   remove the file, with the same command and `rm /etc/verity.d/my.crt` in place of `install` and `restorecon`, and restart.
