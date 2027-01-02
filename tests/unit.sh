@@ -431,6 +431,32 @@ ok "a refusal that does not come again: kept" "0 t_1.raw t_2.raw" "$(FLAKY=$tmp/
 ok "a refusal twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_3.raw REFUSE='*t_3.raw' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 ok "an unrecognised signature, twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_4.raw REFUSE='*t_4.raw' REFUSE_MSG='<27>Image lacks recognized signature.' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
 ok "unlocking not permitted, twice: removed" "1 t_1.raw t_2.raw" "$(NEW=t_5.raw REFUSE='*t_5.raw' REFUSE_MSG='<27>Unlocking of Verity/LUKS volumes not permitted by policy.' POLICY=root=signed+absent run sync) $(find "$ext" -mindepth 1 -printf "%f\n" | LC_ALL=C sort | paste -sd " ")"
+# no certificate fits: said so, with what to do. A kernel that cannot check signatures makes systemd say "busy": not a
+# refusal it can tell from a busy device, so the image is kept as before, but what is wrong is said
+neither="<31>Validation of dm-verity signature failed via the kernel, trying userspace validation instead: Device or resource busy\n<31>Activation of signed Verity volume worked neither via the kernel nor in userspace, can't activate."
+busy='<27>Failed to decrypt/set up image: Device or resource busy'
+said() { # said REFUSE_MSG: the exit code, is the image kept, & how many lines say: no certificate fits, what to add, whose rights are wrong, the check failed
+    fresh
+    printf '[sysext.t]\nsysupdate = "t"\n' | config
+    mkdir -p "$ext" "$tmp/root/etc/verity.d" && : > "$ext/t_1.raw"
+    : > "$tmp/root/etc/verity.d/fine.crt"
+    [[ -z ${LOOSE:-} ]] || (cd "$tmp/root" && : >> etc/verity.d/mine.crt && chmod g+w "$LOOSE")
+    echo "$(STOWAH_TRUST_OWNER=$(id -u) NEW=t_2.raw REFUSE='*t_2.raw' REFUSE_MSG=$1 POLICY=root=signed+absent run sync)" \
+        "$([[ -e $ext/t_2.raw ]] && echo kept || echo removed)" \
+        "$(grep -c 'under the image policy of this machine.*(no certificate that counts there fits its signature)' "$tmp/out")" \
+        "$(grep -c "if you trust who signed it, add that certificate to the disk's /etc/verity.d; see" "$tmp/out")" \
+        "$(grep -c "so it does not count: $tmp/root/${LOOSE:-.*}\. If" "$tmp/out")" \
+        "$(grep -c 'the check itself failed' "$tmp/out")"
+}
+ok "no certificate fits: said, refused twice" "1 removed 2 2 0 0" "$(said '<27>Image lacks recognized signature.')"
+ok "& the one others can write is named" "1 removed 2 2 2 0" "$(LOOSE=etc/verity.d/mine.crt said '<27>Image lacks recognized signature.')"
+ok "or the folder they can" "1 removed 2 2 2 0" "$(LOOSE=etc/verity.d said '<27>Image lacks recognized signature.')"
+ok "on a kernel that cannot check signatures: said, kept" "1 kept 1 1 0 0" "$(said "$neither\n$busy")"
+ok "& the one others can write is named there too" "1 kept 1 1 1 0" "$(LOOSE=etc/verity.d/mine.crt said "$neither\n$busy")"
+ok "busy for another reason: the check failed" "1 kept 0 0 0 1" "$(LOOSE=etc/verity.d/mine.crt said "$busy")"
+ok "busy under a policy that takes it unsigned, too: the check failed" "1 kept 0 0 0 1" \
+    "$(said "$neither\n<31>Activation of signed Verity volume without validating signature is permitted by policy. Continuing.\n$busy")"
+ok "no signature at all: a certificate would not help" "1 removed 0 0 0 0" "$(LOOSE=etc/verity.d/mine.crt said '<27>x: Image does not match image policy.')"
 # a versioned directory, NAME.raw.v
 fresh
 printf '[sysext.t]\nsysupdate = "t"\n' | config

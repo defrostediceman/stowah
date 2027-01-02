@@ -368,6 +368,13 @@ etc_certs() {
     done
 }
 
+# What in OS/etc/verity.d does not count because of its rights: the certificates, & their folders. loose_certs OS OWNER
+loose_certs() {
+    local d=$1/etc/verity.d
+    find "$1/etc" -maxdepth 2 \( -path "$1/etc" -o -path "$d" -o -path "$d/*.crt" -type f \) \
+        \( ! -user "$2" -o -perm /022 \) 2> /dev/null
+}
+
 # Make WORK a tmpfs & WORK/certs the certificates the next start checks a KIND by: those in /usr/lib/verity.d & in the
 # /etc/verity.d on the disk. Confexts are merged before sysexts, so for a sysext one in /etc must be in the merged /etc
 # too, & the same. With TRUST, the root of another OS, those are its own. Run it in a mount namespace of its own: it
@@ -402,7 +409,7 @@ next_certs() {
 # Mount RAW under POLICY trusting only the certificates of next_certs, as the next start will, or with TRUST, the root of
 # another OS, as that OS's will. policy_trusted KIND NAME RAW POLICY [TRUST] [ROOTHASH]
 policy_trusted() (
-    kind=$1 name=$2 raw=$3 policy=$4 trust=${5:-} roothash=${6:-} rc=0 out="" errors=""
+    kind=$1 name=$2 raw=$3 policy=$4 trust=${5:-} roothash=${6:-} rc=0 out="" errors="" todo="" loose="" under=""
     hint="(is it signed for a certificate there?)"
     [[ -z $trust ]] || hint="(does that OS trust its certificate?)"
     # 0: taken; 3: systemd-dissect refused it; 2: it could not be tried, which says nothing of the image
@@ -412,9 +419,10 @@ policy_trusted() (
     }
     trap 'rm -rf --one-file-system "$probe"' EXIT
     # shellcheck disable=SC2016 # expanded by the inner shell, from its arguments
-    out=$(unshare --mount --propagation private bash -O nullglob -c "$(declare -f etc_certs next_certs)"'
+    out=$(unshare --mount --propagation private bash -O nullglob -c "$(declare -f etc_certs loose_certs next_certs)"'
         command -v systemd-dissect > /dev/null && command -v timeout > /dev/null || exit 2
         next_certs "$1" "$8" "$5" "$9" "$4" && mkdir "$4/mnt" || exit 2
+        loose_certs "${5:-$1}" "$9" | sed "s/^/loose: /" >&2 # before they are hidden
         usr=$(realpath -m "$1/usr/lib/verity.d") at=""
         [[ -z $5 ]] || mkdir -p "$usr" 2> /dev/null || [[ -d $usr ]] || exit 2
         # in place of the first of these there is, & the others hidden
@@ -448,13 +456,33 @@ policy_trusted() (
         rc=2
         errors=$(awk 'match($0, /^<[0-9]+>/) && substr($0, 2, RLENGTH - 2) % 8 <= 3' <<< "$out")
         grep -qE '^<[0-9]+>(.*: Image does not match image policy\.|Image lacks recognized signature\.|Unlocking of Verity/LUKS volumes not permitted by policy\.)$' <<< "$errors" && rc=3
+        # No certificate fits. A kernel that cannot check signatures itself refuses them as invalid, which libcryptsetup
+        # takes for a device in use: then systemd ends with "busy" instead.
+        if grep -qE '^<[0-9]+>Image lacks recognized signature\.$' <<< "$errors" ||
+            { grep -qE '^<[0-9]+>Failed to decrypt/set up image: Device or resource busy$' <<< "$errors" &&
+                grep -qE "^<[0-9]+>Activation of signed Verity volume worked neither via the kernel nor in userspace, can't activate\.$" <<< "$out" &&
+                ! grep -q 'without validating signature is permitted by policy' <<< "$out"; }; then
+            hint="(no certificate that counts there fits its signature)"
+            todo="if you trust who signed it, add that certificate to the disk's $trust/etc/verity.d"
+            loose=$(sed -n 's/^loose: //p' <<< "$out" | paste -sd ' ')
+            [[ -z $loose ]] || todo="not root's, or others can write to it, so it does not count: $loose. If that holds the right certificate, chown it root:root & chmod it go-w. Or $todo"
+            todo+="; see \"Your own extensions on somebody else's image\" in the README"
+        fi
     fi
+    out=$(sed '/^loose: /d' <<< "$out")
     [[ $rc == 0 ]] || tail -n 20 <<< "$out" >&2
-    case $rc in
+    under="under the image policy of ${trust:-this machine}${policy:+, $policy,} trusting only $trust/usr/lib/verity.d & the disk's $trust/etc/verity.d, as ${trust:+its }boot does $hint"
+    case $rc${todo:+todo} in
         0) ;;
-        3)
-            log "$kind.$name: refused under the image policy of ${trust:-this machine}${policy:+, $policy,} trusting only $trust/usr/lib/verity.d & the disk's $trust/etc/verity.d, as ${trust:+its }boot does $hint"
+        3*)
+            log "$kind.$name: refused $under"
+            [[ -z $todo ]] || log "$kind.$name: $todo"
             exit 3
+            ;;
+        2todo)
+            log "$kind.$name: not taken $under: nothing is changed for it"
+            log "$kind.$name: $todo"
+            exit 2
             ;;
         *)
             log "$kind.$name: could not be checked under the image policy (the check itself failed): nothing is changed for it"
