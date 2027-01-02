@@ -318,15 +318,19 @@ is silent while it does.
 | Command | What it does |
 |---|---|
 | `just hooks` | once, after cloning: runs `just lint` before every commit (`git commit --no-verify` skips it) |
-| `just lint` | finds mistakes in the scripts, the workflow and the links between pages |
-| `just fmt` | puts the scripts and the justfile in the one format |
+| `just lint` | finds mistakes in the scripts, the recipes, the workflows and the links between pages |
+| `just fmt` | puts the scripts and the layout of the justfiles in the one format. The shell in a recipe is to change by hand |
 | `just test` | the fast tests, with every outside program faked |
 | `just test-system` | the slow ones: real signatures, a registry and systemd. Needs sudo |
 | `just check` | `lint`, `test` and `test-system`: what a pull request must pass |
 
-- **A test failed?** It prints what it was checking, the line of the test, and what stowah said. Search `stowah` for that
+- **The tests are recipes, too:** [tests/unit.just](tests/unit.just) has those of `just test` and [tests/system.just](tests/system.just)
+  those of `just test-system`, one recipe for each topic. `just --list unit` lists them. They run together, as one script, from top
+  to bottom; alone, `just unit::brew` only prints itself.
+- **A test failed?** It prints what it was checking, the file and line of the test, and what stowah said. Search `stowah` for that
   message.
-- **To add a feature,** add its test first: each one is a line or two, and says in plain words what stowah should do.
+- **To add a feature,** add its test first, to the recipe of its topic: each one is a line or two, and says in plain words what
+  stowah should do.
 - **Releases make themselves** when a pull request is merged ([tag.yaml](.github/workflows/tag.yaml)). Its title decides:
   `fix:` makes a patch release, `feat:` a minor one, anything else none.
 - **Versions are pinned** in [lint/Containerfile](lint/Containerfile) and [tests/Containerfile](tests/Containerfile).

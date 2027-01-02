@@ -9,4 +9,6 @@ COPY --from=shellcheck /bin/shellcheck /usr/local/bin/
 COPY --from=shfmt /bin/shfmt /usr/local/bin/
 COPY --from=just /just /usr/local/bin/
 COPY --from=actionlint /usr/local/bin/actionlint /usr/local/bin/
+# to look inside recipes
+RUN apt-get -qq update && apt-get -qq install --no-install-recommends jq && rm -r /var/lib/apt/lists
 ENTRYPOINT []
