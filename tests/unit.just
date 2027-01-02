@@ -472,15 +472,21 @@ refusals:
 # If no certificate fits, it is said, with what to do
 [script]
 no-certificate:
-    # no certificate fits: said so, with what to do. A kernel that cannot check signatures makes systemd say "busy": not a
-    # refusal it can tell from a busy device, so the image is kept as before, but what is wrong is said
-    neither="<31>Validation of dm-verity signature failed via the kernel, trying userspace validation instead: Device or resource busy\n<31>Activation of signed Verity volume worked neither via the kernel nor in userspace, can't activate."
+    # A kernel built without the check of signatures makes systemd say "busy": told from a busy device by what else it says,
+    # as seen on both kernels, & by the kernel's parameters. VERITY is those, FS what /etc is on
+    fake stat '[[ $1 == -f ]] && echo "${FS:-ext2/ext3}" || exec /usr/bin/stat "$@"'
+    try="<31>Validation of dm-verity signature failed via the kernel, trying userspace validation instead: Device or resource busy"
+    unknown="<31>Userspace PKCS#7 validation failed: error:10800080:PKCS7 routines::signer certificate not found"
+    neither="<31>Activation of signed Verity volume worked neither via the kernel nor in userspace, can't activate."
+    nofit="$try\n$unknown\n$neither"
+    fits="$try\n<31>Userspace PKCS#7 validation succeeded.\n<31>Verity activation via userspace signature logic worked, activating by root hash.\n<31>Activation of Verity via root hash failed: Device or resource busy"
     busy='<27>Failed to decrypt/set up image: Device or resource busy'
     said() { # said REFUSE_MSG: the exit code, is the image kept, & how many lines say: no certificate fits, what to add, whose rights are wrong, the check failed
         fresh
         printf '[sysext.t]\nsysupdate = "t"\n' | config
-        mkdir -p "$ext" "$tmp/root/etc/verity.d" && : > "$ext/t_1.raw"
+        mkdir -p "$ext" "$tmp/root/etc/verity.d" "$tmp/root/sys/module/dm_verity/parameters" && : > "$ext/t_1.raw"
         : > "$tmp/root/etc/verity.d/fine.crt"
+        for p in ${VERITY-prefetch_cluster}; do : > "$tmp/root/sys/module/dm_verity/parameters/$p"; done
         [[ -z ${LOOSE:-} ]] || (cd "$tmp/root" && : >> etc/verity.d/mine.crt && chmod g+w "$LOOSE")
         echo "$(STOWAH_TRUST_OWNER=$(id -u) NEW=t_2.raw REFUSE='*t_2.raw' REFUSE_MSG=$1 POLICY=root=signed+absent run sync)" \
             "$([[ -e $ext/t_2.raw ]] && echo kept || echo removed)" \
@@ -492,12 +498,23 @@ no-certificate:
     ok "no certificate fits: said, refused twice" "1 removed 2 2 0 0" "$(said '<27>Image lacks recognized signature.')"
     ok "& the one others can write is named" "1 removed 2 2 2 0" "$(LOOSE=etc/verity.d/mine.crt said '<27>Image lacks recognized signature.')"
     ok "or the folder they can" "1 removed 2 2 2 0" "$(LOOSE=etc/verity.d said '<27>Image lacks recognized signature.')"
-    ok "on a kernel that cannot check signatures: said, kept" "1 kept 1 1 0 0" "$(said "$neither\n$busy")"
-    ok "& the one others can write is named there too" "1 kept 1 1 1 0" "$(LOOSE=etc/verity.d/mine.crt said "$neither\n$busy")"
+    ok "on a kernel without the check of signatures: the same" "1 removed 2 2 0 0" "$(said "$nofit\n$busy")"
+    ok "& with no certificate at all" "1 removed 2 2 0 0" "$(said "$try\n<31>No userspace dm-verity certificates found.\n$neither\n$busy")"
+    ok "& the one others can write is named there too" "1 removed 2 2 2 0" "$(LOOSE=etc/verity.d/mine.crt said "$nofit\n$busy")"
+    # not certain: said, but kept
+    ok "a kernel with that check, which may know the certificate: kept" "1 kept 1 1 0 0" "$(VERITY="prefetch_cluster require_signatures" said "$nofit\n$busy")"
+    ok "dm-verity not loaded, so nothing known of the kernel: kept" "1 kept 1 1 0 0" "$(VERITY="" said "$nofit\n$busy")"
+    ok "systemd told not to look at the certificates: kept" "1 kept 1 1 0 0" \
+        "$(said "$try\n<31>Userspace dm-verity signature authentication disabled via \$SYSTEMD_ALLOW_USERSPACE_VERITY environment variable.\n$neither\n$busy")"
+    ok "a certificate that could not be read: kept" "1 kept 1 1 0 0" "$(said "<31>Failed to open '/usr/lib/verity.d/a.crt', ignoring: Cannot allocate memory\n$nofit\n$busy")"
+    ok "one that fits in another try: kept" "1 kept 1 1 0 0" "$(said "$nofit\n$fits\n$busy")"
+    ok "a certificate left out only as /etc may not last: kept" "1 kept 1 1 0 0" "$(FS=overlayfs said "$nofit\n$busy")"
+    ok "a busy device & a certificate that fits: the check failed" "1 kept 0 0 0 1" "$(said "$fits\n$busy")"
     ok "busy for another reason: the check failed" "1 kept 0 0 0 1" "$(LOOSE=etc/verity.d/mine.crt said "$busy")"
     ok "busy under a policy that takes it unsigned, too: the check failed" "1 kept 0 0 0 1" \
-        "$(said "$neither\n<31>Activation of signed Verity volume without validating signature is permitted by policy. Continuing.\n$busy")"
+        "$(said "$nofit\n<31>Activation of signed Verity volume without validating signature is permitted by policy. Continuing.\n$busy")"
     ok "no signature at all: a certificate would not help" "1 removed 0 0 0 0" "$(LOOSE=etc/verity.d/mine.crt said '<27>x: Image does not match image policy.')"
+    rm "$tmp/bin/stat"
 
 # Images & certificates in other places: a .raw.v directory, links that lead elsewhere, a certificate that goes
 [script]
@@ -587,6 +604,16 @@ certificates:
         id() { echo 54321; }
         trusts confext
     )"
+    # one that cannot be read is not known, rather than not trusted, as what is not trusted is removed
+    fresh
+    certs "$usr" a.crt=A
+    certs "$etc" b.crt=B
+    ln -s nothing "$usr/gone.crt"
+    ok "a link to nothing is no certificate" "a.crt=A b.crt=B" "$(trusts confext)"
+    chmod 000 "$usr/a.crt"
+    ok "one of the image's that cannot be read: fails" 1 "$(trusts confext | grep -c '^failed')"
+    chmod 644 "$usr/a.crt" && chmod 000 "$etc/b.crt"
+    ok "nor one of /etc's" 1 "$(trusts confext | grep -c '^failed')"
     # a merged confext: the disk's /etc is under it
     fake awk '[[ $* == */proc/self/mountinfo ]] || exec /usr/bin/awk "$@"'
     merged() { # merged NAME=TEXT... -- NAME=TEXT...: the disk's, then the merged /etc's
