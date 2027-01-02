@@ -474,7 +474,8 @@ policy_trusted() (
             # if systemd did not look, could not read a certificate, or found the right one in another of its tries.
             [[ -e $verity/prefetch_cluster && ! -e $verity/require_signatures ]] &&
                 grep -qE '^<[0-9]+>(No userspace dm-verity certificates found|Userspace PKCS#7 validation failed)' <<< "$out" &&
-                ! grep -qE "^<[0-9]+>(Userspace PKCS#7 validation succeeded|Failed to open '.*\.crt')" <<< "$out" && rc=3
+                ! grep -qE "^<[0-9]+>Userspace PKCS#7 validation succeeded" <<< "$out" && rc=3
+            ! grep -qE "^<[0-9]+>Failed to open '.*\.crt'" <<< "$out" || rc=2 # on any kernel: that one may be the right one
             # Nor on any kernel if one was left out that the next start may have
             if grep -q '^unsure: ' <<< "$out"; then
                 rc=2
@@ -964,7 +965,7 @@ recheck_kernels() {
             log "$item: what is kept for kernel $k is refused by $trust: roll the trust first (ship the new certificate beside the old one, in one release)"
             rc=1
         else
-            rm -f -- "$l"
+            rm -f -- "$l" || { rc=1 && continue; }
             printf '%s %s\n' "$(date -u +%FT%TZ)" "unlinked: refused under this machine's image policy" >> "$d/unlinked"
             log "$item: UNLINKED what was kept for kernel $k: this machine's image policy refuses it, & it would stop every merge"
         fi
@@ -985,9 +986,13 @@ kernel_dirs() {
 # The kernels the boot loader's entries start, so a staged deployment's & a rollback's, read from each UKI & from the
 # kernel file each entry names (vmlinuz-VERSION). Nothing when they cannot be read, as without root or bootctl.
 boot_kernels() {
-    local esp f entries
+    local esp f dirs entries=()
     command -v bootctl > /dev/null || return 0
-    for esp in $(bootctl --print-esp-path 2> /dev/null) $(bootctl --print-boot-path 2> /dev/null); do
+    dirs="$(bootctl --print-esp-path 2> /dev/null || true) $(bootctl --print-boot-path 2> /dev/null || true)"
+    for esp in $dirs; do entries+=("$esp"/loader/entries/*.conf); done
+    # An entry that names its kernel file otherwise starts one not known here: then say nothing, or its sysext would go
+    awk '/^linux[ \t]/ && !/\/vmlinuz-[^\/ \t]+[ \t]*$/ { exit 1 }' /dev/null "${entries[@]}" || return 0
+    for esp in $dirs; do
         [[ -d $esp ]] || continue
         while IFS= read -r -d '' f; do
             bootctl kernel-inspect "$f" 2> /dev/null | sed -n 's/^ *Version: *//p'

@@ -529,6 +529,7 @@ no-certificate:
     ok "systemd told not to look at the certificates: kept" "1 kept 1 1 0 0" \
         "$(said "$try\n<31>Userspace dm-verity signature authentication disabled via \$SYSTEMD_ALLOW_USERSPACE_VERITY environment variable.\n$neither\n$busy")"
     ok "a certificate that could not be read: kept" "1 kept 1 1 0 0" "$(said "<31>Failed to open '/usr/lib/verity.d/a.crt', ignoring: Cannot allocate memory\n$nofit\n$busy")"
+    ok "nor on a kernel with that check" "1 kept 1 1 0 0" "$(said "<31>Failed to open '/usr/lib/verity.d/a.crt', ignoring: Cannot allocate memory\n<27>Image lacks recognized signature.")"
     ok "one that fits in another try: kept" "1 kept 1 1 0 0" "$(said "$nofit\n$fits\n$busy")"
     for no in "$nofit\n$busy" '<27>Image lacks recognized signature.'; do # the second as a kernel with that check has it
         ok "a certificate left out only as /etc may not last: kept" "1 kept 1 1 0 0" "$(FS=overlayfs said "$no")"
@@ -835,6 +836,10 @@ prune:
     # the boot loader starts 3.0 & 4.0: 1.0, though synced last, goes, & 4.0 stays
     mkdir -p "$tmp/esp/EFI/Linux/bootc" && echo 3.0-1.x86_64 > "$tmp/esp/EFI/Linux/bootc/a.efi" && echo 4.0-1.x86_64 > "$tmp/esp/EFI/Linux/bootc/b.efi"
     ok "with the boot loader's kernels: theirs stay & the rest go" "0 no yes yes" "$(ESP=$tmp/esp UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-4.0-1.x86_64.raw ]] && echo yes || echo no)"
+    # 4.0 is started by an entry that does not say so
+    rm "$tmp/esp/EFI/Linux/bootc/b.efi" && mkdir -p "$tmp/esp/loader/entries"
+    echo 'linux /EFI/Linux/bootc_composefs-abc/vmlinuz' > "$tmp/esp/loader/entries/b.conf"
+    ok "an entry whose kernel cannot be told: none goes for it" "0 yes" "$(ESP=$tmp/esp UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-4.0-1.x86_64.raw ]] && echo yes || echo no)"
 
 # A running kernel with an odd name, & a fetch while another run is in progress
 [script]
@@ -892,6 +897,9 @@ trust-root:
     ok "sync: a loop device that fails, not a refusal: kept" "1 yes" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' REFUSE_MSG='<27>Failed to set up loopback device for x: No such device or address' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
     rm -f "$tmp/flake"
     ok "sync: refused once, not again: kept" "0 yes" "$(FLAKY=$tmp/flake MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
+    chmod a-w "$ext"
+    ok "sync: refused, but it cannot be unlinked: fails, & does not say it was" "1 0" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' MERGED=nvidia-1.0-1.x86_64 run sync) $(grep -c UNLINKED "$tmp/out")"
+    chmod u+w "$ext"
     ok "sync: a kept image this machine refuses is unlinked, the run goes on" "0 no 1" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes || echo no) $(grep -c 'UNLINKED what was kept for kernel 2.0-1.x86_64' "$tmp/out")"
     ok "& status says so" 1 "$(
         MERGED=nvidia-1.0-1.x86_64 run status > /dev/null
