@@ -642,6 +642,29 @@ unreadable:
     mkdir -p "$tmp/root/etc/systemd/sysext.conf.d" && printf '[SysExt]\nImagePolicy=root=signed+absent\n' > "$tmp/root/etc/systemd/sysext.conf.d/x.conf"
     ok "fetched, with no systemd-analyze & a policy: refused, never mounted without it" "1 0 1" "$(STOWAH_ANALYZE=/nonexistent run sync) $(did 'systemd-dissect.* --mount') $(grep -c 'systemd-analyze is missing' "$tmp/out")"
 
+# `stowah rollback` puts back the previous version, but not one signed with a key that is no longer the item's
+[script]
+rollback:
+    fake skopeo 'if [[ $1 == inspect ]]; then echo "${NEW:-}"; exit; fi
+    for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && echo image > "$d/ab"; }; done'
+    fresh
+    echo old > "$tmp/k.pub"
+    printf '[sysext.f]\nimage = "ghcr.io/a/f:1"\nkey = "%s"\n' "$tmp/k.pub" | config
+    live() { basename "$(dirname "$(readlink "$ext/f.raw")")"; }
+    export MERGED=f
+    NEW=one run sync > /dev/null
+    one=$(live)
+    NEW=two run sync > /dev/null
+    two=$(live)
+    ok "two versions" yes "$([[ -n $one && $one != "$two" ]] && echo yes)"
+    echo new > "$tmp/k.pub"
+    ok "the previous version has another key: it is not put back, & the live one is not held back" "1 $two 1 no" \
+        "$(run rollback sysext.f) $(live) $(grep -c 'the previous version was signed with another key' "$tmp/out") $([[ -e $tmp/root/var/lib/stowah/sysext/f/rejected ]] && echo yes || echo no)"
+    echo old > "$tmp/k.pub"
+    ok "with its key it is" "0 $one" "$(run rollback sysext.f) $(live)"
+    unset MERGED
+    : > "$tmp/k.pub"
+
 # Kernel-bound sysexts: NAME-K for each kernel K
 [script]
 kernels:
