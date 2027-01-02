@@ -135,6 +135,24 @@ containers:
     ok "success clears the retry" "0 2" "$(run sync) $(did systemctl)"
     fresh
     web
+    echo 'unit = "web.service"' >> "$tmp/root/etc/stowah/config.toml"
+    echo new > "$tmp/root/id"
+    ok "here before there was a record of restarts: not restarted" "0 0" "$(run sync) $(did systemctl)"
+    echo newer > "$tmp/root/id"
+    ok "pulled by hand, or by a run that was then killed: restarted, once" "0 0 1" "$(NEW=newer run sync) $(NEW=newer run sync) $(did systemctl)"
+    rm "$tmp/root/var/lib/stowah/container.web.up"
+    echo "$ME web.service newer" > "$tmp/root/var/lib/stowah/container.web.restart"
+    : > "$LOG"
+    ok "a restart that an older stowah still had to do" "0 0 1" "$(NEW=newer run sync) $(NEW=newer run sync) $(did systemctl)"
+    fresh
+    for i in one two; do printf '[container.%s]\nimage = "docker.io/a/web:1"\nuser = "%s"\nunit = "%s.service"\n' $i "$ME" $i; done | config
+    run sync > /dev/null
+    : > "$LOG"
+    NEW=newer run sync > /dev/null
+    ok "two with one image: each is restarted, once" "1 1" "$(did 'systemctl .*one.service') $(did 'systemctl .*two.service')"
+    : > "$LOG"
+    fresh
+    web
     e=$tmp/root/usr/lib/stowah/container/web
     mkdir -p "$e"
     echo '{}' > "$e/manifest.json"
@@ -173,8 +191,9 @@ containers:
     (
         flock 9
         run sync > "$tmp/rc"
-    ) 9> "$tmp/root/var/lib/stowah/lock"
+    ) 9> "$tmp/root/var/lib/stowah/sync.lock"
     ok "two at once" 1 "$(cat "$tmp/rc")"
+    ok "only root can open the lock, & so hold it" 600 "$(rm "$tmp/root/var/lib/stowah/sync.lock" && run sync > /dev/null && stat -c %a "$tmp/root/var/lib/stowah/sync.lock")"
 
 # Flatpak
 [script]
@@ -283,6 +302,9 @@ brew:
     run sync > /dev/null
     ok "brew upgrade" 1 "$(did 'brew upgrade')"
     ok "brew fails" 1 "$(BREW_RC=1 run sync)"
+    fake brew '[[ $1 != bundle ]] || { sleep 5 & echo $! > "$STOWAH_ROOT/pid"; }'
+    ok "what brew leaves running does not block the next run" "0 0" "$(run sync) $(run sync)"
+    kill "$(< "$tmp/root/pid")"
 
 # Extensions through systemd-sysupdate
 [script]
@@ -507,6 +529,7 @@ no-certificate:
     ok "systemd told not to look at the certificates: kept" "1 kept 1 1 0 0" \
         "$(said "$try\n<31>Userspace dm-verity signature authentication disabled via \$SYSTEMD_ALLOW_USERSPACE_VERITY environment variable.\n$neither\n$busy")"
     ok "a certificate that could not be read: kept" "1 kept 1 1 0 0" "$(said "<31>Failed to open '/usr/lib/verity.d/a.crt', ignoring: Cannot allocate memory\n$nofit\n$busy")"
+    ok "nor on a kernel with that check" "1 kept 1 1 0 0" "$(said "<31>Failed to open '/usr/lib/verity.d/a.crt', ignoring: Cannot allocate memory\n<27>Image lacks recognized signature.")"
     ok "one that fits in another try: kept" "1 kept 1 1 0 0" "$(said "$nofit\n$fits\n$busy")"
     for no in "$nofit\n$busy" '<27>Image lacks recognized signature.'; do # the second as a kernel with that check has it
         ok "a certificate left out only as /etc may not last: kept" "1 kept 1 1 0 0" "$(FS=overlayfs said "$no")"
@@ -691,7 +714,17 @@ rollback:
     ok "the previous version has another key: it is not put back, & the live one is not held back" "1 $two 1 no" \
         "$(run rollback sysext.f) $(live) $(grep -c 'the previous version was signed with another key' "$tmp/out") $([[ -e $tmp/root/var/lib/stowah/sysext/f/rejected ]] && echo yes || echo no)"
     echo old > "$tmp/k.pub"
+    state=$tmp/root/var/lib/stowah/sysext/f
+    mv "$state/$one/key" "$tmp/key"
+    ok "without its key file: said as that" "1 $two 1" "$(run rollback sysext.f) $(live) $(grep -c 'has no key file' "$tmp/out")"
+    mv "$tmp/key" "$state/$one/key"
+    ok "a rollback that fails holds nothing back" "1 $two no" "$(EXT_RC=1 run rollback sysext.f) $(live) $([[ -s $state/rejected ]] && echo yes || echo no)"
     ok "with its key it is" "0 $one" "$(run rollback sysext.f) $(live)"
+    ok "& status names the one held back" 1 "$(run status > /dev/null && grep -c "^sysext.f  *${one:0:12}, HOLDS BACK ${two:0:12}$" "$tmp/out")"
+    NEW=three run sync > /dev/null
+    ok "until a newer one is in place" "0" "$(run status > /dev/null && grep -c 'HOLDS BACK' "$tmp/out")"
+    : > "$(readlink "$ext/f.raw")"
+    ok "an empty version is replaced: the one before it stays the one to go back to" "0 0 $one" "$(NEW=four run sync) $(run rollback sysext.f) $(live)"
     unset MERGED
     : > "$tmp/k.pub"
 
@@ -736,6 +769,40 @@ installed:
     NEW=3 run sync sysext.f > /dev/null
     ok "the newest is held back & what is installed would be refused: fails" "1 1 1" "$(NEW=3 REFUSE='*/f.raw' run sync) $(said 'sysext.f: holding back') $(said 'sysext.f: the next start would refuse the version installed')"
     unset MERGED
+
+# After a version that failed its check, the settings of the one in place are loaded again, by a later run if need be
+[script]
+reload:
+    # /etc & what is merged follow the links. The check loads what is in /etc: a bad version, & then fails; others only while nothing is down
+    fake systemd-confext 'cd "$STOWAH_ROOT"; l=run/confexts/c.raw; [[ -L $l ]] || l=var/lib/confexts/c.raw
+    if [[ $1 == refresh ]]; then rm -f unmerged; cat "$l" > files 2> /dev/null || echo host > files; exit; fi
+    [[ -L $l && ! -e unmerged ]] && n=c || n=none
+    echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"$n\"]}]"'
+    fake skopeo 'if [[ $1 == inspect ]]; then echo "$NEW"; exit; fi
+    for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && echo "$NEW" > "$d/ab"; }; done'
+    fresh
+    printf '[confext.c]\nimage = "ghcr.io/a/c:1"\nkey = "%s"\ncheck = "cd $STOWAH_ROOT; if grep bad files; then cp files loaded; false; else test ! -e down && cp files loaded; fi"\n' "$tmp/k.pub" | config
+    now() { (cd "$tmp/root" && echo "$(< files) $(< loaded)"); }
+    ok "the first one fails its check: the host's own settings are loaded again" "1 host host" "$(NEW=bad1 run sync) $(now)"
+    ok "the next one passes" "0 A A" "$(NEW=A run sync) $(now)"
+    touch "$tmp/root/down"
+    ok "one fails, & loading the old settings too" "1 A bad2" "$(NEW=bad2 run sync) $(now)"
+    ok "the next run fails, as they are still not loaded" "1 A bad2" "$(NEW=bad2 run sync) $(now)"
+    rm "$tmp/root/down"
+    ok "& loads them once it can" "0 A A" "$(NEW=bad2 run sync) $(now)"
+    echo other > "$tmp/root/loaded"
+    ok "after which the check is not run again" "0 A other" "$(NEW=bad2 run sync) $(now)"
+    touch "$tmp/root/unmerged"
+    ok "one held back, & the old one not merged: merged again" "0 no" "$(NEW=bad2 run sync) $([[ -e $tmp/root/unmerged ]] && echo yes || echo no)"
+    touch "$tmp/root/down"
+    NEW=bad3 run sync > /dev/null
+    rm "$tmp/root/down"
+    ok "loaded too if the registry has the old one again" "0 A A" "$(NEW=A run sync) $(now)"
+    touch "$tmp/root/down"
+    NEW=bad4 run sync > /dev/null
+    sed -i "/^check/d" "$tmp/root/etc/stowah/config.toml" && NEW=A run sync > /dev/null
+    : > "$LOG"
+    ok "nothing waits for a check that the config no longer has" "0 0" "$(NEW=A run sync) $(grep -c "systemd-confext refresh" "$LOG")"
 
 # Kernel-bound sysexts: NAME-K for each kernel K
 [script]
@@ -813,6 +880,10 @@ prune:
     # the boot loader starts 3.0 & 4.0: 1.0, though synced last, goes, & 4.0 stays
     mkdir -p "$tmp/esp/EFI/Linux/bootc" && echo 3.0-1.x86_64 > "$tmp/esp/EFI/Linux/bootc/a.efi" && echo 4.0-1.x86_64 > "$tmp/esp/EFI/Linux/bootc/b.efi"
     ok "with the boot loader's kernels: theirs stay & the rest go" "0 no yes yes" "$(ESP=$tmp/esp UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-1.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-3.0-1.x86_64.raw ]] && echo yes || echo no) $([[ -L $ext/nvidia-4.0-1.x86_64.raw ]] && echo yes || echo no)"
+    # 4.0 is started by an entry that does not say so
+    rm "$tmp/esp/EFI/Linux/bootc/b.efi" && mkdir -p "$tmp/esp/loader/entries"
+    echo 'linux /EFI/Linux/bootc_composefs-abc/vmlinuz' > "$tmp/esp/loader/entries/b.conf"
+    ok "an entry whose kernel cannot be told: none goes for it" "0 yes" "$(ESP=$tmp/esp UNAME=3.0-1.x86_64 MERGED=nvidia-3.0-1.x86_64 run sync sysext.nvidia) $([[ -L $ext/nvidia-4.0-1.x86_64.raw ]] && echo yes || echo no)"
 
 # A running kernel with an odd name, & a fetch while another run is in progress
 [script]
@@ -833,10 +904,12 @@ odd-kernels:
     (
         flock 9
         sleep 2
-    ) 9> "$tmp/root/var/lib/stowah/lock" &
+    ) 9> "$tmp/root/var/lib/stowah/sync.lock" &
     sleep 0.5
     ok "sync does not wait for another run" 1 "$(run sync)"
-    ok "fetch does" 0 "$(run fetch --kernel 2.0-1.x86_64)"
+    (sleep 0.5 && sed -i 's/nvidia:/other:/' "$tmp/root/etc/stowah/config.toml") &
+    : > "$LOG"
+    ok "fetch does, & goes by the config that run left" "0 1" "$(run fetch --kernel 2.0-1.x86_64) $(did 'skopeo inspect .*/other:')"
     wait
 
 # With --trust-root an image is linked only if this machine & the next OS both take it
@@ -868,6 +941,9 @@ trust-root:
     ok "sync: a loop device that fails, not a refusal: kept" "1 yes" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' REFUSE_MSG='<27>Failed to set up loopback device for x: No such device or address' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
     rm -f "$tmp/flake"
     ok "sync: refused once, not again: kept" "0 yes" "$(FLAKY=$tmp/flake MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes)"
+    chmod a-w "$ext"
+    ok "sync: refused, but it cannot be unlinked: fails, & does not say it was" "1 0" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' MERGED=nvidia-1.0-1.x86_64 run sync) $(grep -c UNLINKED "$tmp/out")"
+    chmod u+w "$ext"
     ok "sync: a kept image this machine refuses is unlinked, the run goes on" "0 no 1" "$(REFUSE='*/nvidia-2.0-1.x86_64/*' MERGED=nvidia-1.0-1.x86_64 run sync) $([[ -L $ext/nvidia-2.0-1.x86_64.raw ]] && echo yes || echo no) $(grep -c 'UNLINKED what was kept for kernel 2.0-1.x86_64' "$tmp/out")"
     ok "& status says so" 1 "$(
         MERGED=nvidia-1.0-1.x86_64 run status > /dev/null
@@ -954,3 +1030,11 @@ config-place:
     [[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
     : > "$LOG"
     ok "one that breaks the config: fails, the rest done as before" "1 1 1" "$(NEW=2 run sync) $(grep -c 'is not valid now' "$tmp/out") $(did 'flatpak install .* org.example.C')"
+    # a version whose config this stowah cannot read: in /etc only while that version is on trial
+    fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah/config.toml
+    [[ $1 != refresh ]] || sed -i /nope/d "$c"
+    [[ $1 != refresh || ! -L $STOWAH_ROOT/run/confexts/host.raw ]] || printf "%b" "${BRINGS:-}" >> "$c"
+    [[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
+    printf '%s\n' "$saved" | config
+    ok "one whose config this stowah cannot read is not kept" "1 1 0" "$(BRINGS='[nope.x]\n' NEW=4 run sync) $(grep -c 'cannot read its own config' "$tmp/out") $(grep -c 'nope' "$tmp/root/etc/stowah/config.toml")"
+    ok "nor held back: it, or a mended one, goes in as soon as it can be read" "0 1" "$(NEW=4 run sync) $(grep -c 'confext.host: now' "$tmp/out")"

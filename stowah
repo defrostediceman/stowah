@@ -158,16 +158,17 @@ check_item() {
 
 # Run a command as a user, in that user's home & runtime directory.
 # Root's registry login stays with root.
+# Without the lock (9>&-), as in run_check: what the command leaves running would hold on to it.
 as_user() {
     local user=$1 uid home
     shift
     if [[ $user == "$(id -un)" ]]; then
-        "$@"
+        "$@" 9>&-
         return
     fi
     uid=$(id -u "$user")
     home=$(getent passwd "$user" | cut -d: -f6)
-    (cd / && runuser -u "$user" -- env -u REGISTRY_AUTH_FILE HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "$@")
+    (cd / && runuser -u "$user" -- env -u REGISTRY_AUTH_FILE HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "$@" 9>&-)
 }
 
 sha() { sha256sum | cut -d' ' -f1; }
@@ -179,11 +180,14 @@ link() { ln -sfnT "$1" "$2"; }
 container_id() { as_user "$1" podman image inspect --format '{{.Id}}' "$2" 2> /dev/null || true; }
 
 sync_container() {
-    local name=$1 image user unit old new want have manager=(systemctl)
+    # up: the user, unit & image of the last restart that worked
+    local name=$1 image user unit old new want have up=$STATE/container.$1.up manager=(systemctl)
     image=$(get "container.$name" image) user=$(get "container.$name" user root)
     unit=$(get "container.$name" unit)
     [[ $user == root ]] || manager=(systemctl --user)
     old=$(container_id "$user" "$image")
+    # With no record yet, the unit is taken to run what is here now. In .restart an older stowah noted a restart still to do
+    [[ -z $unit || -e $up || -e $STATE/container.$name.restart ]] || echo "$user $unit $old" > "$up"
     if [[ -f $EMBEDDED/$name/reference && $(< "$EMBEDDED/$name/reference") == "$image" ]]; then
         # Compare digests, not names: an OS update or rollback changes the copy behind one name.
         want=sha256:$(sha < "$EMBEDDED/$name/manifest.json")
@@ -195,22 +199,17 @@ sync_container() {
     fi
     new=$(container_id "$user" "$image")
     [[ -n $new ]] || die "container.$name: $image is not in $user's storage after the copy"
-    local pending=$STATE/container.$name.restart
+    [[ -z $unit || $new == "$old" ]] || : > "$up"
+    # Before the old copy goes: until then the container still uses it.
+    if [[ -n $unit && $(cat "$up" 2> /dev/null) != "$user $unit $new" ]]; then
+        as_user "$user" "${manager[@]}" restart "$unit"
+        echo "$user $unit $new" > "$up"
+    fi
     if [[ $new == "$old" ]]; then
-        if [[ -n $unit && -f $pending && $(< "$pending") == "$user $unit $new" ]]; then
-            as_user "$user" "${manager[@]}" restart "$unit"
-        fi
-        rm -f "$pending"
         log "container.$name: up to date"
         return
     fi
     log "container.$name: now ${new:0:12}"
-    # Before the old copy goes: until then the container still uses it.
-    if [[ -n $unit ]]; then
-        echo "$user $unit $new" > "$pending"
-        as_user "$user" "${manager[@]}" restart "$unit"
-    fi
-    rm -f "$pending"
     # Remove only the copy just replaced, and only if nothing else names or uses it.
     if [[ -n $old && $(as_user "$user" podman image inspect --format '{{len .RepoTags}}' "$old" 2> /dev/null || true) == 0 ]]; then
         as_user "$user" podman rmi "$old" > /dev/null 2>&1 || log "container.$name: kept ${old:0:12}, still in use"
@@ -270,7 +269,7 @@ is_merged() {
 
 # Merge & make sure the machine is still usable. Returns 3 if only the item's check failed.
 refresh() {
-    local item=$1 kind=${1%%.*} writable=no
+    local item=$1 kind=${1%%.*} writable=no config=$ROOT/etc/stowah/config.toml
     [[ -w $ROOT/etc ]] && writable=yes
     "systemd-$kind" refresh >&2 || {
         log "$item: systemd-$kind refresh failed"
@@ -284,18 +283,32 @@ refresh() {
         log "$item: the merge made /etc read-only; see \"Keeping /etc writable\" in the README"
         return 1
     fi
+    # It would stop every later run, one that brings the cure too
+    if [[ $kind == confext && -e $config ]] && ! (reread_config "$config"); then
+        log "$item: with it merged, this stowah cannot read its own config"
+        return 1
+    fi
     run_check "$item" || return 3
 }
 
+# A check may load the merged settings. The mark says that the last one did not pass, so those loaded may be a version's
+# that is gone: sync then runs it again. It is in /run, as a restart loads what is in place anyway.
 run_check() {
-    local check
+    local check mark=$ROOT/run/stowah/$1
     check=$(get "$1" check)
+    rm -f "$mark" # so that none stays of a check taken out of the config
+    [[ -n $check ]] || return 0
+    mkdir -p "${mark%/*}" && : > "$mark"
     # Without the lock, which anything the check leaves running would hold on to.
-    [[ -z $check ]] || timeout 5m bash -c "$check" >&2 9>&- || {
+    timeout -k 10 5m bash -c "$check" >&2 9>&- || {
         log "$1: its check failed: $check"
         return 1
     }
+    rm -f "$mark"
 }
+
+# What is in place is merged, & the last check passed
+in_force() { is_merged "$1" && [[ ! -e $ROOT/run/stowah/$1 ]]; }
 
 # The ImagePolicy= this machine's systemd-sysext or systemd-confext merges by, if it sets one
 host_policy() {
@@ -475,7 +488,8 @@ policy_trusted() (
             # if systemd did not look, could not read a certificate, or found the right one in another of its tries.
             [[ -e $verity/prefetch_cluster && ! -e $verity/require_signatures ]] &&
                 grep -qE '^<[0-9]+>(No userspace dm-verity certificates found|Userspace PKCS#7 validation failed)' <<< "$out" &&
-                ! grep -qE "^<[0-9]+>(Userspace PKCS#7 validation succeeded|Failed to open '.*\.crt')" <<< "$out" && rc=3
+                ! grep -qE "^<[0-9]+>Userspace PKCS#7 validation succeeded" <<< "$out" && rc=3
+            ! grep -qE "^<[0-9]+>Failed to open '.*\.crt'" <<< "$out" || rc=2 # on any kernel: that one may be the right one
             # Nor on any kernel if one was left out that the next start may have
             if grep -q '^unsure: ' <<< "$out"; then
                 rc=2
@@ -595,7 +609,8 @@ install_version() {
     target=$(readlink "$live" || true)
     old=$(version_of "$live")
     previous=$(version_of_previous "$dir")
-    if [[ -n $old && $target != "$raw" ]] && ! is_rejected "$dir" "$old"; then
+    # An empty one is no version to go back to
+    if [[ -s $target && $target != "$raw" ]] && ! is_rejected "$dir" "$old"; then
         link "$old" "$dir/previous" || return 1
     fi
     if link "$raw" "$live" && sync -f "$live"; then return 0; fi
@@ -634,7 +649,7 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
     "systemd-${1%%.*}" refresh >&2 || log "$1: the refresh after going back failed too"
     log "$1: went back to what was there before"
     # The check may have loaded the trial settings before it failed or was stopped.
-    if is_merged "$1"; then run_check "$1" || true; fi
+    run_check "$1" || true
 }
 
 # The files systemd-sysupdate has installed for COMPONENT, one a line, as it lists them: an image it cannot tell
@@ -856,8 +871,11 @@ sync_extension() {
     fi
     digest=$(remote_digest "$item")
     version=$dir/$digest
+    mkdir -p "$dir"
+    echo "$digest" > "$dir/latest" # for status
     if [[ $(version_of "$live") != "$digest" && $NAMED == no ]] && is_rejected "$dir" "$digest"; then
-        is_merged "$item" || die "$item: ${digest:0:12} was rejected & nothing else is merged; 'stowah sync $item' tries it again"
+        in_force "$item" || [[ $installed == 3 ]] || refresh "$item" ||
+            die "$item: ${digest:0:12} was rejected & what was there before is not merged or not passing; 'stowah sync $item' tries ${digest:0:12} again"
         log "$item: holding back ${digest:0:12}, which was rejected; 'stowah sync $item' tries it again"
         [[ -z $doubt ]] || die "$item: $doubt"
         [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
@@ -865,7 +883,7 @@ sync_extension() {
     fi
     store_version "$item" "$digest"
     if [[ $(readlink "$live" || true) == "$version/$name.raw" ]]; then
-        is_merged "$item" || [[ $installed == 3 ]] || refresh "$item" || die "$item: installed, but not merged or not passing"
+        in_force "$item" || [[ $installed == 3 ]] || refresh "$item" || die "$item: installed, but not merged or not passing"
         mark_kernel "$item"
         prune_kernels "$item"
         [[ -z $doubt ]] || die "$item: $doubt"
@@ -965,7 +983,7 @@ recheck_kernels() {
             log "$item: what is kept for kernel $k is refused by $trust: roll the trust first (ship the new certificate beside the old one, in one release)"
             rc=1
         else
-            rm -f -- "$l"
+            rm -f -- "$l" || { rc=1 && continue; }
             printf '%s %s\n' "$(date -u +%FT%TZ)" "unlinked: refused under this machine's image policy" >> "$d/unlinked"
             log "$item: UNLINKED what was kept for kernel $k: this machine's image policy refuses it, & it would stop every merge"
         fi
@@ -986,9 +1004,13 @@ kernel_dirs() {
 # The kernels the boot loader's entries start, so a staged deployment's & a rollback's, read from each UKI & from the
 # kernel file each entry names (vmlinuz-VERSION). Nothing when they cannot be read, as without root or bootctl.
 boot_kernels() {
-    local esp f entries
+    local esp f dirs entries=()
     command -v bootctl > /dev/null || return 0
-    for esp in $(bootctl --print-esp-path 2> /dev/null) $(bootctl --print-boot-path 2> /dev/null); do
+    dirs="$(bootctl --print-esp-path 2> /dev/null || true) $(bootctl --print-boot-path 2> /dev/null || true)"
+    for esp in $dirs; do entries+=("$esp"/loader/entries/*.conf); done
+    # An entry that names its kernel file otherwise starts one not known here: then say nothing, or its sysext would go
+    awk '/^linux[ \t]/ && !/\/vmlinuz-[^\/ \t]+[ \t]*$/ { exit 1 }' /dev/null "${entries[@]}" || return 0
+    for esp in $dirs; do
         [[ -d $esp ]] || continue
         while IFS= read -r -d '' f; do
             bootctl kernel-inspect "$f" 2> /dev/null | sed -n 's/^ *Version: *//p'
@@ -1055,11 +1077,11 @@ rollback_item() {
     ext_dirs "$item"
     back=$(version_of_previous "$dir") bad=$(version_of "$live")
     [[ -n $back && $back != "$bad" && -s $dir/$back/$name.raw ]] || die "$item: there is no previous version"
+    [[ -e $dir/$back/key ]] || die "$item: the previous version has no key file, $dir/$back/key"
     [[ $(< "$dir/$back/key") == "$(sha < "$(get "$item" key)")" ]] || die "$item: the previous version was signed with another key"
-    # First, so that an interrupted rollback cannot bring it back.
-    [[ -z $bad ]] || echo "$bad" >> "$dir/rejected"
     activate "$item" "$back" || die "$item: could not roll back"
-    rm -f "$dir/previous"
+    [[ -z $bad ]] || echo "$bad" >> "$dir/rejected"
+    rm -f "$dir/previous" # the one held back
     log "$item: back to ${back:0:12}; ${bad:0:12} is held back"
 }
 
@@ -1239,9 +1261,13 @@ status_item() {
     printf '%-32s %s\n' "$item" "${state:-not installed}"
 }
 
-# What the last sync found of the version in place, whose dir & live ext_dirs set
+# What the last sync found of the version in place & of the registry's. Its caller has set state, & dir & live by ext_dirs
 refused_state() {
+    local latest
     [[ ! -f $dir/refused || $(< "$dir/refused") != "$(version_of "$live")" ]] || printf ', THE NEXT START WOULD REFUSE IT'
+    latest=$(cat "$dir/latest" 2> /dev/null || true)
+    [[ -n $latest && $latest != "$(version_of "$live")" ]] && is_rejected "$dir" "$latest" || return 0
+    printf '%s, HOLDS BACK %s' "$([[ -n $state ]] || echo not installed)" "${latest:0:12}"
 }
 
 # One line for each kernel a kernel-bound sysext is kept for: the running one's merged, the others' waiting
@@ -1393,6 +1419,20 @@ main() {
         TRUST_ROOT=$(realpath -- "$trust")
         trust_root_ok "$TRUST_ROOT"
     fi
+    # Before the config is read: the run this one waits for may replace it
+    if [[ $command == sync || $command == fetch || $command == rollback ]]; then
+        mkdir -p "$STATE"
+        # Only root may open it: to hold a lock, reading the file is enough
+        (umask 077 && : >> "$STATE/sync.lock")
+        exec 9> "$STATE/sync.lock"
+        # fetch is run by hand, or by an update before it reboots: it waits its turn
+        if [[ $command == fetch ]]; then
+            flock -w 300 9 || die "another stowah is running (waited 5 minutes)"
+        else
+            flock -n 9 || die "another stowah is running"
+        fi
+        rm -rf "$STATE"/fetch.*
+    fi
     wanted=("$@")
     [[ -n $config ]] || config=$(default_config)
     read_config "$config"
@@ -1414,17 +1454,6 @@ main() {
             [[ ${#wanted[@]} == 1 && ${wanted[0]} == @(sysext|confext).* ]] || die "rollback takes one sysext.NAME or confext.NAME"
             ;;
     esac
-    if [[ $command == sync || $command == fetch || $command == rollback ]]; then
-        mkdir -p "$STATE"
-        exec 9> "$STATE/lock"
-        # fetch is run by hand, or by an update before it reboots: it waits its turn
-        if [[ $command == fetch ]]; then
-            flock -w 300 9 || die "another stowah is running (waited 5 minutes)"
-        else
-            flock -n 9 || die "another stowah is running"
-        fi
-        rm -rf "$STATE"/fetch.*
-    fi
     trap stopped=1 TERM INT HUP
     if [[ $command != sync ]]; then
         do_items "${wanted[@]}"
