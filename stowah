@@ -158,16 +158,17 @@ check_item() {
 
 # Run a command as a user, in that user's home & runtime directory.
 # Root's registry login stays with root.
+# Without the lock (9>&-), as in run_check: what the command leaves running would hold on to it.
 as_user() {
     local user=$1 uid home
     shift
     if [[ $user == "$(id -un)" ]]; then
-        "$@"
+        "$@" 9>&-
         return
     fi
     uid=$(id -u "$user")
     home=$(getent passwd "$user" | cut -d: -f6)
-    (cd / && runuser -u "$user" -- env -u REGISTRY_AUTH_FILE HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "$@")
+    (cd / && runuser -u "$user" -- env -u REGISTRY_AUTH_FILE HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" "$@" 9>&-)
 }
 
 sha() { sha256sum | cut -d' ' -f1; }
@@ -1391,6 +1392,20 @@ main() {
         TRUST_ROOT=$(realpath -- "$trust")
         trust_root_ok "$TRUST_ROOT"
     fi
+    # Before the config is read: the run this one waits for may replace it
+    if [[ $command == sync || $command == fetch || $command == rollback ]]; then
+        mkdir -p "$STATE"
+        # Only root may open it: to hold a lock, reading the file is enough
+        (umask 077 && : >> "$STATE/sync.lock")
+        exec 9> "$STATE/sync.lock"
+        # fetch is run by hand, or by an update before it reboots: it waits its turn
+        if [[ $command == fetch ]]; then
+            flock -w 300 9 || die "another stowah is running (waited 5 minutes)"
+        else
+            flock -n 9 || die "another stowah is running"
+        fi
+        rm -rf "$STATE"/fetch.*
+    fi
     wanted=("$@")
     [[ -n $config ]] || config=$(default_config)
     read_config "$config"
@@ -1412,17 +1427,6 @@ main() {
             [[ ${#wanted[@]} == 1 && ${wanted[0]} == @(sysext|confext).* ]] || die "rollback takes one sysext.NAME or confext.NAME"
             ;;
     esac
-    if [[ $command == sync || $command == fetch || $command == rollback ]]; then
-        mkdir -p "$STATE"
-        exec 9> "$STATE/lock"
-        # fetch is run by hand, or by an update before it reboots: it waits its turn
-        if [[ $command == fetch ]]; then
-            flock -w 300 9 || die "another stowah is running (waited 5 minutes)"
-        else
-            flock -n 9 || die "another stowah is running"
-        fi
-        rm -rf "$STATE"/fetch.*
-    fi
     trap stopped=1 TERM INT HUP
     if [[ $command != sync ]]; then
         do_items "${wanted[@]}"

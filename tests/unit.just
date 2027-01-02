@@ -191,8 +191,9 @@ containers:
     (
         flock 9
         run sync > "$tmp/rc"
-    ) 9> "$tmp/root/var/lib/stowah/lock"
+    ) 9> "$tmp/root/var/lib/stowah/sync.lock"
     ok "two at once" 1 "$(cat "$tmp/rc")"
+    ok "only root can open the lock, & so hold it" 600 "$(rm "$tmp/root/var/lib/stowah/sync.lock" && run sync > /dev/null && stat -c %a "$tmp/root/var/lib/stowah/sync.lock")"
 
 # Flatpak
 [script]
@@ -301,6 +302,9 @@ brew:
     run sync > /dev/null
     ok "brew upgrade" 1 "$(did 'brew upgrade')"
     ok "brew fails" 1 "$(BREW_RC=1 run sync)"
+    fake brew '[[ $1 != bundle ]] || { sleep 5 & echo $! > "$STOWAH_ROOT/pid"; }'
+    ok "what brew leaves running does not block the next run" "0 0" "$(run sync) $(run sync)"
+    kill "$(< "$tmp/root/pid")"
 
 # Extensions through systemd-sysupdate
 [script]
@@ -851,10 +855,12 @@ odd-kernels:
     (
         flock 9
         sleep 2
-    ) 9> "$tmp/root/var/lib/stowah/lock" &
+    ) 9> "$tmp/root/var/lib/stowah/sync.lock" &
     sleep 0.5
     ok "sync does not wait for another run" 1 "$(run sync)"
-    ok "fetch does" 0 "$(run fetch --kernel 2.0-1.x86_64)"
+    (sleep 0.5 && sed -i 's/nvidia:/other:/' "$tmp/root/etc/stowah/config.toml") &
+    : > "$LOG"
+    ok "fetch does, & goes by the config that run left" "0 1" "$(run fetch --kernel 2.0-1.x86_64) $(did 'skopeo inspect .*/other:')"
     wait
 
 # With --trust-root an image is linked only if this machine & the next OS both take it
