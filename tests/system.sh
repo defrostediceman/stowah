@@ -237,6 +237,7 @@ restart
 ok "without it, the start would not" none "$(sig)"
 publish_signed sig three other
 ok "nor does stowah take the next one" "1 none" "$(run sync) $(sig)"
+ok "& says no certificate fits, not that the check failed" "yes 0 0" "$(grep -q 'no certificate that counts there fits its signature' out && echo yes) $(grep -c 'does not count: /etc' out) $(grep -c 'the check itself failed' out)"
 cp other.key /etc/verity.d/other.crt
 head -c 999 /dev/urandom > /etc/verity.d/junk.crt
 ok "a private key & rubbish there are no certificates" "1 none" "$(run sync) $(sig)"
@@ -244,8 +245,10 @@ cp trusted.crt /etc/verity.d/mine.crt
 ok "another certificate does not help" "1 none" "$(run sync) $(sig)"
 install -m 666 other.crt /etc/verity.d/other.crt
 ok "one others can write does not count" "1 none" "$(run sync) $(sig)"
+ok "& is named" "yes" "$(grep -q 'does not count: /etc/verity.d/other.crt\. If' out && echo yes)"
 chmod 644 /etc/verity.d/other.crt && chown 1 /etc/verity.d
 ok "nor does one in a folder that is not root's" "1 none" "$(run sync) $(sig)"
+ok "& the folder is named" "yes" "$(grep -q 'does not count: /etc/verity.d\. If' out && echo yes)"
 chown 0 /etc/verity.d
 ok "the right one counts, with rubbish beside it" "0 three" "$(run sync) $(sig)"
 # /etc's comes before the image's of the same name
