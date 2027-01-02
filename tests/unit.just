@@ -790,12 +790,19 @@ reload:
     ok "the next run fails, as they are still not loaded" "1 A bad2" "$(NEW=bad2 run sync) $(now)"
     rm "$tmp/root/down"
     ok "& loads them once it can" "0 A A" "$(NEW=bad2 run sync) $(now)"
+    echo other > "$tmp/root/loaded"
+    ok "after which the check is not run again" "0 A other" "$(NEW=bad2 run sync) $(now)"
     touch "$tmp/root/unmerged"
     ok "one held back, & the old one not merged: merged again" "0 no" "$(NEW=bad2 run sync) $([[ -e $tmp/root/unmerged ]] && echo yes || echo no)"
     touch "$tmp/root/down"
     NEW=bad3 run sync > /dev/null
     rm "$tmp/root/down"
     ok "loaded too if the registry has the old one again" "0 A A" "$(NEW=A run sync) $(now)"
+    touch "$tmp/root/down"
+    NEW=bad4 run sync > /dev/null
+    sed -i "/^check/d" "$tmp/root/etc/stowah/config.toml" && NEW=A run sync > /dev/null
+    : > "$LOG"
+    ok "nothing waits for a check that the config no longer has" "0 0" "$(NEW=A run sync) $(grep -c "systemd-confext refresh" "$LOG")"
 
 # Kernel-bound sysexts: NAME-K for each kernel K
 [script]

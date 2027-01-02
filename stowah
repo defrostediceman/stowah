@@ -296,6 +296,7 @@ refresh() {
 run_check() {
     local check mark=$ROOT/run/stowah/$1
     check=$(get "$1" check)
+    rm -f "$mark" # so that none stays of a check taken out of the config
     [[ -n $check ]] || return 0
     mkdir -p "${mark%/*}" && : > "$mark"
     # Without the lock, which anything the check leaves running would hold on to.
