@@ -179,11 +179,14 @@ link() { ln -sfnT "$1" "$2"; }
 container_id() { as_user "$1" podman image inspect --format '{{.Id}}' "$2" 2> /dev/null || true; }
 
 sync_container() {
-    local name=$1 image user unit old new want have manager=(systemctl)
+    # up: the user, unit & image of the last restart that worked
+    local name=$1 image user unit old new want have up=$STATE/container.$1.up manager=(systemctl)
     image=$(get "container.$name" image) user=$(get "container.$name" user root)
     unit=$(get "container.$name" unit)
     [[ $user == root ]] || manager=(systemctl --user)
     old=$(container_id "$user" "$image")
+    # With no record yet, the unit is taken to run what is here now. In .restart an older stowah noted a restart still to do
+    [[ -z $unit || -e $up || -e $STATE/container.$name.restart ]] || echo "$user $unit $old" > "$up"
     if [[ -f $EMBEDDED/$name/reference && $(< "$EMBEDDED/$name/reference") == "$image" ]]; then
         # Compare digests, not names: an OS update or rollback changes the copy behind one name.
         want=sha256:$(sha < "$EMBEDDED/$name/manifest.json")
@@ -195,22 +198,17 @@ sync_container() {
     fi
     new=$(container_id "$user" "$image")
     [[ -n $new ]] || die "container.$name: $image is not in $user's storage after the copy"
-    local pending=$STATE/container.$name.restart
+    [[ -z $unit || $new == "$old" ]] || : > "$up"
+    # Before the old copy goes: until then the container still uses it.
+    if [[ -n $unit && $(cat "$up" 2> /dev/null) != "$user $unit $new" ]]; then
+        as_user "$user" "${manager[@]}" restart "$unit"
+        echo "$user $unit $new" > "$up"
+    fi
     if [[ $new == "$old" ]]; then
-        if [[ -n $unit && -f $pending && $(< "$pending") == "$user $unit $new" ]]; then
-            as_user "$user" "${manager[@]}" restart "$unit"
-        fi
-        rm -f "$pending"
         log "container.$name: up to date"
         return
     fi
     log "container.$name: now ${new:0:12}"
-    # Before the old copy goes: until then the container still uses it.
-    if [[ -n $unit ]]; then
-        echo "$user $unit $new" > "$pending"
-        as_user "$user" "${manager[@]}" restart "$unit"
-    fi
-    rm -f "$pending"
     # Remove only the copy just replaced, and only if nothing else names or uses it.
     if [[ -n $old && $(as_user "$user" podman image inspect --format '{{len .RepoTags}}' "$old" 2> /dev/null || true) == 0 ]]; then
         as_user "$user" podman rmi "$old" > /dev/null 2>&1 || log "container.$name: kept ${old:0:12}, still in use"

@@ -135,6 +135,24 @@ containers:
     ok "success clears the retry" "0 2" "$(run sync) $(did systemctl)"
     fresh
     web
+    echo 'unit = "web.service"' >> "$tmp/root/etc/stowah/config.toml"
+    echo new > "$tmp/root/id"
+    ok "here before there was a record of restarts: not restarted" "0 0" "$(run sync) $(did systemctl)"
+    echo newer > "$tmp/root/id"
+    ok "pulled by hand, or by a run that was then killed: restarted, once" "0 0 1" "$(NEW=newer run sync) $(NEW=newer run sync) $(did systemctl)"
+    rm "$tmp/root/var/lib/stowah/container.web.up"
+    echo "$ME web.service newer" > "$tmp/root/var/lib/stowah/container.web.restart"
+    : > "$LOG"
+    ok "a restart that an older stowah still had to do" "0 0 1" "$(NEW=newer run sync) $(NEW=newer run sync) $(did systemctl)"
+    fresh
+    for i in one two; do printf '[container.%s]\nimage = "docker.io/a/web:1"\nuser = "%s"\nunit = "%s.service"\n' $i "$ME" $i; done | config
+    run sync > /dev/null
+    : > "$LOG"
+    NEW=newer run sync > /dev/null
+    ok "two with one image: each is restarted, once" "1 1" "$(did 'systemctl .*one.service') $(did 'systemctl .*two.service')"
+    : > "$LOG"
+    fresh
+    web
     e=$tmp/root/usr/lib/stowah/container/web
     mkdir -p "$e"
     echo '{}' > "$e/manifest.json"
