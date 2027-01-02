@@ -171,12 +171,18 @@ An extension can replace any file in `/etc` or `/usr`, so a new version is kept 
   block every login; a label it does not know (built for a newer base) is refused the same way;
 - systemd reports it merged, since `systemd-confext refresh` exits 0 even when it leaves an image out;
 - `/etc` is still writable, if it was before;
+- a confext leaves `/etc/stowah/config.toml`, if there is one, as this stowah can read it. One with a setting only a newer
+  stowah knows goes in once the machine has that;
 - `check` succeeds within five minutes.
 
 Until then it is merged from `/run`, which a reboot clears, so a crash or power cut comes back up on the version before.
 `check` may also load the new settings, with `networkctl reload` for example. A version that fails goes back at once, and
-`check` then runs again, to load the old ones. One that failed `check`, or that you rolled back, is held back until a newer one
-is published or you name it: `stowah sync confext.myhost`. Any other failure is tried again on the next run.
+`check` then runs again, to load the old ones. If that fails too, the next runs fail until it succeeds. One that failed
+`check`, or that you rolled back, is held back until a newer one is published or you name it: `stowah sync confext.myhost`.
+`status` shows it. Any other failure is tried again on the next run.
+
+The registry decides which version is the newest: if its tag is moved back to an older image that was signed with the same
+key, stowah installs that one.
 
 Each sync also checks the version in place again, as the certificates or the policy may have changed. If the next start
 would refuse it, stowah says so, fails the run and shows it in `status`, but leaves it in place: a confext may hold
@@ -257,6 +263,7 @@ rebooting into a new kernel, `stowah fetch --kernel K` downloads its image, chec
 its `SYSEXT_LEVEL`, and links it, but merges nothing and runs no `check`, so the new kernel boots with its modules. It
 fails if there is no image for `K` or a check fails, does nothing if the link is already current, and waits up to 5
 minutes for a run in progress; for the running kernel it is `sync`. With no item named it does every kernel-bound one.
+A version put in place this way does not get its `check` after the reboot either, as `sync` finds it merged.
 
 systemd-sysext dissects every image linked in `/var/lib/extensions` under the machine's image policy and
 certificates, whatever its level, before it leaves those for other kernels out, and one it refuses stops the

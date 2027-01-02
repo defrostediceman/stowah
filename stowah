@@ -269,7 +269,7 @@ is_merged() {
 
 # Merge & make sure the machine is still usable. Returns 3 if only the item's check failed.
 refresh() {
-    local item=$1 kind=${1%%.*} writable=no
+    local item=$1 kind=${1%%.*} writable=no config=$ROOT/etc/stowah/config.toml
     [[ -w $ROOT/etc ]] && writable=yes
     "systemd-$kind" refresh >&2 || {
         log "$item: systemd-$kind refresh failed"
@@ -283,18 +283,31 @@ refresh() {
         log "$item: the merge made /etc read-only; see \"Keeping /etc writable\" in the README"
         return 1
     fi
+    # It would stop every later run, one that brings the cure too
+    if [[ $kind == confext && -e $config ]] && ! (reread_config "$config"); then
+        log "$item: with it merged, this stowah cannot read its own config"
+        return 1
+    fi
     run_check "$item" || return 3
 }
 
+# A check may load the merged settings. The mark says that the last one did not pass, so those loaded may be a version's
+# that is gone: sync then runs it again. It is in /run, as a restart loads what is in place anyway.
 run_check() {
-    local check
+    local check mark=$ROOT/run/stowah/$1
     check=$(get "$1" check)
+    [[ -n $check ]] || return 0
+    mkdir -p "${mark%/*}" && : > "$mark"
     # Without the lock, which anything the check leaves running would hold on to.
-    [[ -z $check ]] || timeout 5m bash -c "$check" >&2 9>&- || {
+    timeout -k 10 5m bash -c "$check" >&2 9>&- || {
         log "$1: its check failed: $check"
         return 1
     }
+    rm -f "$mark"
 }
+
+# What is in place is merged, & the last check passed
+in_force() { is_merged "$1" && [[ ! -e $ROOT/run/stowah/$1 ]]; }
 
 # The ImagePolicy= this machine's systemd-sysext or systemd-confext merges by, if it sets one
 host_policy() {
@@ -595,7 +608,8 @@ install_version() {
     target=$(readlink "$live" || true)
     old=$(version_of "$live")
     previous=$(version_of_previous "$dir")
-    if [[ -n $old && $target != "$raw" ]] && ! is_rejected "$dir" "$old"; then
+    # An empty one is no version to go back to
+    if [[ -s $target && $target != "$raw" ]] && ! is_rejected "$dir" "$old"; then
         link "$old" "$dir/previous" || return 1
     fi
     if link "$raw" "$live" && sync -f "$live"; then return 0; fi
@@ -634,7 +648,7 @@ go_back() { # go_back ITEM TRIAL: drop the version on trial
     "systemd-${1%%.*}" refresh >&2 || log "$1: the refresh after going back failed too"
     log "$1: went back to what was there before"
     # The check may have loaded the trial settings before it failed or was stopped.
-    if is_merged "$1"; then run_check "$1" || true; fi
+    run_check "$1" || true
 }
 
 # The files systemd-sysupdate has installed for COMPONENT, one a line, as it lists them: an image it cannot tell
@@ -856,8 +870,11 @@ sync_extension() {
     fi
     digest=$(remote_digest "$item")
     version=$dir/$digest
+    mkdir -p "$dir"
+    echo "$digest" > "$dir/latest" # for status
     if [[ $(version_of "$live") != "$digest" && $NAMED == no ]] && is_rejected "$dir" "$digest"; then
-        is_merged "$item" || die "$item: ${digest:0:12} was rejected & nothing else is merged; 'stowah sync $item' tries it again"
+        in_force "$item" || [[ $installed == 3 ]] || refresh "$item" ||
+            die "$item: ${digest:0:12} was rejected & what was there before is not merged or not passing; 'stowah sync $item' tries ${digest:0:12} again"
         log "$item: holding back ${digest:0:12}, which was rejected; 'stowah sync $item' tries it again"
         [[ -z $doubt ]] || die "$item: $doubt"
         [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
@@ -865,7 +882,7 @@ sync_extension() {
     fi
     store_version "$item" "$digest"
     if [[ $(readlink "$live" || true) == "$version/$name.raw" ]]; then
-        is_merged "$item" || [[ $installed == 3 ]] || refresh "$item" || die "$item: installed, but not merged or not passing"
+        in_force "$item" || [[ $installed == 3 ]] || refresh "$item" || die "$item: installed, but not merged or not passing"
         mark_kernel "$item"
         prune_kernels "$item"
         [[ -z $doubt ]] || die "$item: $doubt"
@@ -1059,11 +1076,11 @@ rollback_item() {
     ext_dirs "$item"
     back=$(version_of_previous "$dir") bad=$(version_of "$live")
     [[ -n $back && $back != "$bad" && -s $dir/$back/$name.raw ]] || die "$item: there is no previous version"
+    [[ -e $dir/$back/key ]] || die "$item: the previous version has no key file, $dir/$back/key"
     [[ $(< "$dir/$back/key") == "$(sha < "$(get "$item" key)")" ]] || die "$item: the previous version was signed with another key"
-    # First, so that an interrupted rollback cannot bring it back.
-    [[ -z $bad ]] || echo "$bad" >> "$dir/rejected"
     activate "$item" "$back" || die "$item: could not roll back"
-    rm -f "$dir/previous"
+    [[ -z $bad ]] || echo "$bad" >> "$dir/rejected"
+    rm -f "$dir/previous" # the one held back
     log "$item: back to ${back:0:12}; ${bad:0:12} is held back"
 }
 
@@ -1243,9 +1260,13 @@ status_item() {
     printf '%-32s %s\n' "$item" "${state:-not installed}"
 }
 
-# What the last sync found of the version in place, whose dir & live ext_dirs set
+# What the last sync found of the version in place & of the registry's. Its caller has set state, & dir & live by ext_dirs
 refused_state() {
+    local latest
     [[ ! -f $dir/refused || $(< "$dir/refused") != "$(version_of "$live")" ]] || printf ', THE NEXT START WOULD REFUSE IT'
+    latest=$(cat "$dir/latest" 2> /dev/null || true)
+    [[ -n $latest && $latest != "$(version_of "$live")" ]] && is_rejected "$dir" "$latest" || return 0
+    printf '%s, HOLDS BACK %s' "$([[ -n $state ]] || echo not installed)" "${latest:0:12}"
 }
 
 # One line for each kernel a kernel-bound sysext is kept for: the running one's merged, the others' waiting

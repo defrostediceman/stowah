@@ -714,7 +714,17 @@ rollback:
     ok "the previous version has another key: it is not put back, & the live one is not held back" "1 $two 1 no" \
         "$(run rollback sysext.f) $(live) $(grep -c 'the previous version was signed with another key' "$tmp/out") $([[ -e $tmp/root/var/lib/stowah/sysext/f/rejected ]] && echo yes || echo no)"
     echo old > "$tmp/k.pub"
+    state=$tmp/root/var/lib/stowah/sysext/f
+    mv "$state/$one/key" "$tmp/key"
+    ok "without its key file: said as that" "1 $two 1" "$(run rollback sysext.f) $(live) $(grep -c 'has no key file' "$tmp/out")"
+    mv "$tmp/key" "$state/$one/key"
+    ok "a rollback that fails holds nothing back" "1 $two no" "$(EXT_RC=1 run rollback sysext.f) $(live) $([[ -s $state/rejected ]] && echo yes || echo no)"
     ok "with its key it is" "0 $one" "$(run rollback sysext.f) $(live)"
+    ok "& status names the one held back" 1 "$(run status > /dev/null && grep -c "^sysext.f  *${one:0:12}, HOLDS BACK ${two:0:12}$" "$tmp/out")"
+    NEW=three run sync > /dev/null
+    ok "until a newer one is in place" "0" "$(run status > /dev/null && grep -c 'HOLDS BACK' "$tmp/out")"
+    : > "$(readlink "$ext/f.raw")"
+    ok "an empty version is replaced: the one before it stays the one to go back to" "0 0 $one" "$(NEW=four run sync) $(run rollback sysext.f) $(live)"
     unset MERGED
     : > "$tmp/k.pub"
 
@@ -759,6 +769,33 @@ installed:
     NEW=3 run sync sysext.f > /dev/null
     ok "the newest is held back & what is installed would be refused: fails" "1 1 1" "$(NEW=3 REFUSE='*/f.raw' run sync) $(said 'sysext.f: holding back') $(said 'sysext.f: the next start would refuse the version installed')"
     unset MERGED
+
+# After a version that failed its check, the settings of the one in place are loaded again, by a later run if need be
+[script]
+reload:
+    # /etc & what is merged follow the links. The check loads what is in /etc: a bad version, & then fails; others only while nothing is down
+    fake systemd-confext 'cd "$STOWAH_ROOT"; l=run/confexts/c.raw; [[ -L $l ]] || l=var/lib/confexts/c.raw
+    if [[ $1 == refresh ]]; then rm -f unmerged; cat "$l" > files 2> /dev/null || echo host > files; exit; fi
+    [[ -L $l && ! -e unmerged ]] && n=c || n=none
+    echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"$n\"]}]"'
+    fake skopeo 'if [[ $1 == inspect ]]; then echo "$NEW"; exit; fi
+    for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && echo "$NEW" > "$d/ab"; }; done'
+    fresh
+    printf '[confext.c]\nimage = "ghcr.io/a/c:1"\nkey = "%s"\ncheck = "cd $STOWAH_ROOT; if grep bad files; then cp files loaded; false; else test ! -e down && cp files loaded; fi"\n' "$tmp/k.pub" | config
+    now() { (cd "$tmp/root" && echo "$(< files) $(< loaded)"); }
+    ok "the first one fails its check: the host's own settings are loaded again" "1 host host" "$(NEW=bad1 run sync) $(now)"
+    ok "the next one passes" "0 A A" "$(NEW=A run sync) $(now)"
+    touch "$tmp/root/down"
+    ok "one fails, & loading the old settings too" "1 A bad2" "$(NEW=bad2 run sync) $(now)"
+    ok "the next run fails, as they are still not loaded" "1 A bad2" "$(NEW=bad2 run sync) $(now)"
+    rm "$tmp/root/down"
+    ok "& loads them once it can" "0 A A" "$(NEW=bad2 run sync) $(now)"
+    touch "$tmp/root/unmerged"
+    ok "one held back, & the old one not merged: merged again" "0 no" "$(NEW=bad2 run sync) $([[ -e $tmp/root/unmerged ]] && echo yes || echo no)"
+    touch "$tmp/root/down"
+    NEW=bad3 run sync > /dev/null
+    rm "$tmp/root/down"
+    ok "loaded too if the registry has the old one again" "0 A A" "$(NEW=A run sync) $(now)"
 
 # Kernel-bound sysexts: NAME-K for each kernel K
 [script]
@@ -986,3 +1023,11 @@ config-place:
     [[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
     : > "$LOG"
     ok "one that breaks the config: fails, the rest done as before" "1 1 1" "$(NEW=2 run sync) $(grep -c 'is not valid now' "$tmp/out") $(did 'flatpak install .* org.example.C')"
+    # a version whose config this stowah cannot read: in /etc only while that version is on trial
+    fake systemd-confext 'c=$STOWAH_ROOT/etc/stowah/config.toml
+    [[ $1 != refresh ]] || sed -i /nope/d "$c"
+    [[ $1 != refresh || ! -L $STOWAH_ROOT/run/confexts/host.raw ]] || printf "%b" "${BRINGS:-}" >> "$c"
+    [[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"host\"]}]"'
+    printf '%s\n' "$saved" | config
+    ok "one whose config this stowah cannot read is not kept" "1 1 0" "$(BRINGS='[nope.x]\n' NEW=4 run sync) $(grep -c 'cannot read its own config' "$tmp/out") $(grep -c 'nope' "$tmp/root/etc/stowah/config.toml")"
+    ok "nor held back: it, or a mended one, goes in as soon as it can be read" "0 1" "$(NEW=4 run sync) $(grep -c 'confext.host: now' "$tmp/out")"
