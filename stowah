@@ -469,13 +469,18 @@ policy_trusted() (
                 grep -qE "^<[0-9]+>Activation of signed Verity volume worked neither via the kernel nor in userspace, can't activate\.$" <<< "$out" &&
                 ! grep -q 'without validating signature is permitted by policy' <<< "$out"; }; then
             hint="(no certificate that counts there fits its signature)"
+            todo="if you trust who signed it, add that certificate to the disk's $trust/etc/verity.d"
             # Device in use or not, systemd has then held the signature against the certificates itself. Only a kernel
             # with that check could still know it, & one without has no require_signatures: there it is a refusal. But not
             # if systemd did not look, could not read a certificate, or found the right one in another of its tries.
             [[ -e $verity/prefetch_cluster && ! -e $verity/require_signatures ]] &&
                 grep -qE '^<[0-9]+>(No userspace dm-verity certificates found|Userspace PKCS#7 validation failed)' <<< "$out" &&
-                ! grep -qE "^unsure: |^<[0-9]+>(Userspace PKCS#7 validation succeeded|Failed to open '.*\.crt')" <<< "$out" && rc=3
-            todo="if you trust who signed it, add that certificate to the disk's $trust/etc/verity.d"
+                ! grep -qE "^<[0-9]+>(Userspace PKCS#7 validation succeeded|Failed to open '.*\.crt')" <<< "$out" && rc=3
+            # Nor on any kernel if one was left out that the next start may have
+            if grep -q '^unsure: ' <<< "$out"; then
+                rc=2
+                todo="the certificates in /etc/verity.d were left out, as the next start may not have them: /etc is an overlay or a tmpfs, or no confext is merged. If none of them fits: $todo"
+            fi
             loose=$(sed -n 's/^loose: //p' <<< "$out" | paste -sd ' ')
             [[ -z $loose ]] || todo="not root's, or others can write to it, so it does not count: $loose. If that holds the right certificate, chown it root:root & chmod it go-w. Or $todo"
             todo+="; see \"Your own extensions on somebody else's image\" in the README"
@@ -808,8 +813,29 @@ mark_kernel() {
     touch "$dir/fetched"
 }
 
+# Check the version in place again, as the next start will: what it refuses there stops every extension of its kind.
+# Returns 3 if it is refused twice, & 2 if it could not be checked. It is kept all the same: a confext may hold the
+# network & the sign-in, so only the owner can judge that. DIR/refused has its version, for status.
+recheck_installed() {
+    local item=$1 kind=${1%%.*} name dir live trial raw policy rc=0
+    name=$(ext_name "$item")
+    ext_dirs "$item"
+    raw=$(readlink "$live") && [[ $raw == "$dir/"* && -s $raw ]] || return 0 # an empty one is fetched again
+    policy=$(check_policy "$kind") || return 2
+    policy_check "$kind" "$name" "$raw" "$policy" "" "$(sig_root_hash "$raw")" || rc=$?
+    case $rc in
+        0) rm -f "$dir/refused" ;;
+        3)
+            version_of "$live" > "$dir/refused"
+            log "$item: THE NEXT START WOULD REFUSE what is installed, & with it merge no $kind at all. It is kept. Unless a newer version passes, trust its certificate again (\"Your own extensions on somebody else's image\" in the README), or remove the item from the config & then the link ${live#"$ROOT"}"
+            ;;
+        *) rc=2 ;;
+    esac
+    return "$rc"
+}
+
 sync_extension() {
-    local item=$1 name dir live trial digest version rc=0 unchecked=""
+    local item=$1 name dir live trial digest version rc=0 unchecked="" installed=0 doubt=""
     if [[ -n $(get "$item" sysupdate) ]]; then
         sync_sysupdate "$item" "$(get "$item" sysupdate)"
         return
@@ -818,6 +844,12 @@ sync_extension() {
     ext_dirs "$item"
     # One that could not be checked stays, & fails the run once this kernel's is in place
     recheck_kernels "$item" || unchecked=1
+    recheck_installed "$item" || installed=$?
+    case $installed in
+        0) ;;
+        3) doubt="the next start would refuse the version installed" ;;
+        *) doubt="the version installed could not be checked" ;;
+    esac
     # Left by a run that was killed
     if [[ $(version_of "$trial") != "" && $(readlink "$trial") == "$dir/"* ]]; then
         go_back "$item" "$trial"
@@ -827,14 +859,16 @@ sync_extension() {
     if [[ $(version_of "$live") != "$digest" && $NAMED == no ]] && is_rejected "$dir" "$digest"; then
         is_merged "$item" || die "$item: ${digest:0:12} was rejected & nothing else is merged; 'stowah sync $item' tries it again"
         log "$item: holding back ${digest:0:12}, which was rejected; 'stowah sync $item' tries it again"
+        [[ -z $doubt ]] || die "$item: $doubt"
         [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
         return
     fi
     store_version "$item" "$digest"
     if [[ $(readlink "$live" || true) == "$version/$name.raw" ]]; then
-        is_merged "$item" || refresh "$item" || die "$item: installed, but not merged or not passing"
+        is_merged "$item" || [[ $installed == 3 ]] || refresh "$item" || die "$item: installed, but not merged or not passing"
         mark_kernel "$item"
         prune_kernels "$item"
+        [[ -z $doubt ]] || die "$item: $doubt"
         log "$item: up to date"
         [[ -z $unchecked ]] || die "$item: what is kept for another kernel could not be checked"
         return
@@ -1199,9 +1233,15 @@ status_item() {
             [[ -z $(get "$item" sysupdate) ]] || state="sysupdate"
             state=${state:0:12}
             [[ -z $state ]] || is_merged "$item" || state="$state, NOT MERGED"
+            state+=$(refused_state)
             ;;
     esac
     printf '%-32s %s\n' "$item" "${state:-not installed}"
+}
+
+# What the last sync found of the version in place, whose dir & live ext_dirs set
+refused_state() {
+    [[ ! -f $dir/refused || $(< "$dir/refused") != "$(version_of "$live")" ]] || printf ', THE NEXT START WOULD REFUSE IT'
 }
 
 # One line for each kernel a kernel-bound sysext is kept for: the running one's merged, the others' waiting
@@ -1216,6 +1256,7 @@ status_kernels() {
         if [[ $k == "$RUNNING" ]]; then
             running=yes
             [[ -z $state ]] || is_merged "$item" || state="$state, NOT MERGED"
+            state+=$(refused_state)
         else
             [[ -z $state ]] || state="$state, waits for that kernel"
         fi

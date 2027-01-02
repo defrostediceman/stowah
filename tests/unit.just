@@ -326,9 +326,9 @@ policy:
     # The release is named for the image's item (t, or for a download STATE/KIND/NAME/DIGEST/new, NAME), & says
     # SYSEXT_LEVEL=K for NAME-K, or else $LEVEL. REFUSE is a glob of images the policy refuses (with REFUSE_MSG,
     # REFUSE_RC, & HANG to take too long), REFUSE_POLICY one policy (for REFUSE_FOR); FLAKY refuses one mount.
-    fake systemd-dissect 'm=${*: -1} raw=${*: -2:1} n=t; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr"; exit; }
+    fake systemd-dissect 'm=${*: -1} raw=${*: -2:1} n=t; [[ $1 != --umount ]] || { rm -rf "${m:?}/usr" "$m/etc"; exit; }
     [[ $raw != */new ]] || n=$(basename "$(dirname "$(dirname "$raw")")")
-    [[ " $* " != *" --mount "* ]] || { mkdir -p "$m/usr/lib/extension-release.d" && printf "%s\n" "${LEVEL-SYSEXT_LEVEL=${n#*-}}" > "$m/usr/lib/extension-release.d/extension-release.$n"; }
+    [[ " $* " != *" --mount "* ]] || for d in "$m/usr/lib" "$m/etc"; do mkdir -p "$d/extension-release.d" && printf "%s\n" "${LEVEL-SYSEXT_LEVEL=${n#*-}}" > "$d/extension-release.d/extension-release.$n"; done
     [[ -z ${REFUSE:-} || $raw != $REFUSE ]] || { [[ -z ${HANG:-} ]] || sleep 30; printf "%b\n" "${REFUSE_MSG-<27>$raw: Image does not match image policy.}" >&2; exit "${REFUSE_RC:-1}"; }
     [[ -z ${REFUSE_POLICY:-} || " $* " != *" --image-policy=$REFUSE_POLICY "* || $raw != ${REFUSE_FOR:-*} ]] || { echo "<27>$raw: Image does not match image policy." >&2; exit 1; }
     [[ -z ${FLAKY:-} || -e $FLAKY || " $* " != *" --mount "* ]] || { : > "$FLAKY"; echo "<27>$raw: Image does not match image policy." >&2; exit 1; }
@@ -508,7 +508,10 @@ no-certificate:
         "$(said "$try\n<31>Userspace dm-verity signature authentication disabled via \$SYSTEMD_ALLOW_USERSPACE_VERITY environment variable.\n$neither\n$busy")"
     ok "a certificate that could not be read: kept" "1 kept 1 1 0 0" "$(said "<31>Failed to open '/usr/lib/verity.d/a.crt', ignoring: Cannot allocate memory\n$nofit\n$busy")"
     ok "one that fits in another try: kept" "1 kept 1 1 0 0" "$(said "$nofit\n$fits\n$busy")"
-    ok "a certificate left out only as /etc may not last: kept" "1 kept 1 1 0 0" "$(FS=overlayfs said "$nofit\n$busy")"
+    for no in "$nofit\n$busy" '<27>Image lacks recognized signature.'; do # the second as a kernel with that check has it
+        ok "a certificate left out only as /etc may not last: kept" "1 kept 1 1 0 0" "$(FS=overlayfs said "$no")"
+        ok "& why is said" 1 "$(grep -c 'the certificates in /etc/verity.d were left out' "$tmp/out")"
+    done
     ok "a busy device & a certificate that fits: the check failed" "1 kept 0 0 0 1" "$(said "$fits\n$busy")"
     ok "busy for another reason: the check failed" "1 kept 0 0 0 1" "$(LOOSE=etc/verity.d/mine.crt said "$busy")"
     ok "busy under a policy that takes it unsigned, too: the check failed" "1 kept 0 0 0 1" \
@@ -691,6 +694,48 @@ rollback:
     ok "with its key it is" "0 $one" "$(run rollback sysext.f) $(live)"
     unset MERGED
     : > "$tmp/k.pub"
+
+# What is installed is checked again at each sync: if the next start would refuse it, it stays, but that is said & the run fails
+[script]
+installed:
+    fake systemd-confext '[[ $1 != status ]] || echo "[{\"hierarchy\":\"/etc\",\"extensions\":[\"${MERGED_C-c}\"]}]"'
+    fake skopeo 'if [[ $1 == inspect ]]; then [[ -z ${DOWN:-} ]] || exit 1; echo "${*: -1} $([[ $* != *"${ITEM:-/f:}"* ]] || echo "${NEW:-}")"; exit; fi
+    for a; do [[ $a != dir:* ]] || { d=${a#dir:}; mkdir -p "$d" && echo "{\"layers\":[{\"digest\":\"sha256:ab\"}]}" > "$d/manifest.json" && echo image > "$d/ab"; }; done'
+    fresh
+    for i in sysext.f sysext.g confext.c; do printf '[%s]\nimage = "ghcr.io/a/%s:1"\nkey = "%s"\n' "$i" "${i#*.}" "$tmp/k.pub"; done | config
+    export MERGED='f","g'
+    said() { grep -c "$1" "$tmp/out"; }
+    status() { # status PATTERN: how many lines of it say so
+        run status > /dev/null
+        said "$1"
+    }
+    live() { readlink "$tmp/root/var/lib/${2:-extensions}/$1.raw" | sed 's|.*/\([0-9a-f]*\)/[^/]*$|\1|'; }
+    ok "three installed" 0 "$(run sync)"
+    first=$(live f) c=$(live c confexts)
+    : > "$LOG"
+    ok "each is mounted once a run to check it again" "0 3 3" "$(run sync) $(said ': up to date') $(did 'systemd-dissect.* --mount')"
+    : > "$LOG"
+    ok "one the next start would refuse: it stays, nothing is merged, said, never up to date, the run fails" "1 $first 0 1 0" \
+        "$(REFUSE='*/f.raw' run sync sysext.f) $(live f) $(did 'systemd-sysext refresh') $(said 'sysext.f: THE NEXT START WOULD REFUSE') $(said 'up to date')"
+    ok "& status says so, of that one" "1 1" "$(status '^sysext.f .*THE NEXT START WOULD REFUSE IT') $(status 'WOULD REFUSE')"
+    : > "$LOG"
+    ok "not merged either: not merged for it" "1 0" "$(MERGED=g REFUSE='*/f.raw' run sync sysext.f) $(did 'systemd-sysext refresh')"
+    ok "a confext too: it stays" "1 $c 1" "$(REFUSE='*/c.raw' run sync confext.c) $(live c confexts) $(said 'confext.c: THE NEXT START WOULD REFUSE')"
+    ok "the other items are done: another sysext gets its new version" "1 1 1" "$(ITEM=/g: NEW=2 REFUSE='*/f.raw' run sync) $(said 'sysext.g: now') $(said 'confext.c: up to date')"
+    ok "the registry cannot be reached: said all the same" "1 1" "$(DOWN=1 REFUSE='*/f.raw' run sync sysext.f) $(said 'THE NEXT START WOULD REFUSE')"
+    ok "a refusal that does not come again is none" "0 1" "$(rm -f "$tmp/flake" && FLAKY=$tmp/flake run sync sysext.f) $(said 'up to date')"
+    ok "trusted again: status is as before" 0 "$(status 'sysext.*WOULD REFUSE')"
+    ok "it cannot be checked: it stays, said, the run fails" "1 $first 1 0" \
+        "$(UNSHARE_RC=1 run sync sysext.f) $(live f) $(said 'the version installed could not be checked') $(said 'up to date\|WOULD REFUSE')"
+    : > "$LOG"
+    ok "& is merged if it was not, as before" "1 1" "$(MERGED=g UNSHARE_RC=1 run sync sysext.f) $(did 'systemd-sysext refresh')"
+    REFUSE='*/f.raw' run sync sysext.f > /dev/null
+    ok "a newer version that passes solves it" "0 1 yes" "$(NEW=2 REFUSE='*/f.raw' run sync sysext.f) $(said 'sysext.f: now') $([[ $(live f) != "$first" ]] && echo yes)"
+    ok "& status no longer says it" 0 "$(status 'sysext.*WOULD REFUSE')"
+    echo 'check = "false"' > "$tmp/check" && sed -i "/a\/f:1/r $tmp/check" "$tmp/root/etc/stowah/config.toml"
+    NEW=3 run sync sysext.f > /dev/null
+    ok "the newest is held back & what is installed would be refused: fails" "1 1 1" "$(NEW=3 REFUSE='*/f.raw' run sync) $(said 'sysext.f: holding back') $(said 'sysext.f: the next start would refuse the version installed')"
+    unset MERGED
 
 # Kernel-bound sysexts: NAME-K for each kernel K
 [script]

@@ -262,6 +262,12 @@ disk-certificates:
     restart
     ok "& the next start merges it" two "$(sig)"
     on_disk rm /etc/verity.d/other.crt
+    item sysext tool >> /etc/stowah/config.toml
+    publish sysext tool t3
+    ok "with it gone, what is installed stays merged, but the run fails; another item is updated" "1 two t3" "$(run sync) $(sig) $(cat /usr/share/tool.txt)"
+    ok "& says that the next start would refuse it" "1 0" "$(grep -c 'confext.sig: THE NEXT START WOULD REFUSE' out) $(grep -c 'sig: up to date' out)"
+    ok "as does status" 1 "$(stowah status | grep -c '^confext.sig .*WOULD REFUSE')"
+    item confext sig > /etc/stowah/config.toml
     restart
     ok "without it, the start would not" none "$(sig)"
     publish_signed sig three other
@@ -410,6 +416,14 @@ trust-root:
     on_disk mkdir -p /etc/verity.d
     on_disk cp "$work/other.crt" /etc/verity.d/
     ok "for one on the disk too: merged" "0 own" "$(run sync sysext.drv) $(drv)"
+    # no confext merged: whether the next start has that certificate cannot be told, which is no refusal
+    publish_kernel_signed 94.0-1.test own-next other
+    run fetch --kernel 94.0-1.test sysext.drv > /dev/null
+    cp /etc/stowah/config.toml drv.toml # the writable layer has it, & goes too
+    systemd-confext unmerge > /dev/null 2>&1
+    ok "while no confext is merged: what is kept stays, & the run fails" "1 yes 1" "$(run sync -c "$work/drv.toml" sysext.drv) $([[ -L /var/lib/extensions/drv-94.0-1.test.raw ]] && echo yes || echo no) $(grep -c 'the version installed could not be checked' out)"
+    systemd-confext refresh > /dev/null 2>&1
+    ok "& with it merged again, all is well" 0 "$(run sync sysext.drv)"
     publish_kernel_signed "$k" own2 other
     rm /etc/verity.d/other.crt
     ok "for one the writable layer hides: refused" "1 own" "$(run sync sysext.drv) $(drv)"
